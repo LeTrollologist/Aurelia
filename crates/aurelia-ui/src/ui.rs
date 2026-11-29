@@ -147,9 +147,10 @@ fn render_tool_button(
 fn restore_and_preview(state: &mut AppState, apply: impl Fn(&mut aurelia_core::layer::Layer)) {
     let AppState {
         filter_original_pixels,
-        document,
+        session,
         ..
     } = state;
+    let document = &mut session.document;
     let Some(orig) = filter_original_pixels else {
         return;
     };
@@ -384,7 +385,7 @@ fn render_title_bar(ui: &mut egui::Ui, state: &mut AppState) {
 
 pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
     state.ui_ppp = ctx.pixels_per_point().max(0.01);
-    let accent = state.document.theme.accent_color();
+    let accent = state.session.document.theme.accent_color();
     let [ar, ag, ab, _] = accent.to_rgba8();
     let accent_c32 = Color32::from_rgb(ar, ag, ab);
     let accent_dim_c32 = Color32::from_rgba_unmultiplied(ar, ag, ab, 45);
@@ -621,8 +622,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             ui.separator();
                             if ui.button("Select All (Ctrl+A)").clicked() {
                                 state.selection = Some(SelectionMask::select_all(
-                                    state.document.width,
-                                    state.document.height,
+                                    state.session.document.width,
+                                    state.session.document.height,
                                 ));
                                 state.set_status("Selected All");
                                 ui.close_menu();
@@ -635,7 +636,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                 ui.close_menu();
                             }
                             if ui.button("◱ Select Layer Alpha").clicked() {
-                                if let Some(layer) = state.document.active_layer() {
+                                if let Some(layer) = state.session.document.active_layer() {
                                     let mask = SelectionMask::from_layer(layer, 8);
                                     let selected = mask.mask.iter().filter(|&&v| v > 8).count();
                                     state.selection = Some(mask);
@@ -650,6 +651,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             }
                             if ui.button("∩ Intersect with Layer Alpha").clicked() {
                                 let alpha = state
+                                    .session
                                     .document
                                     .active_layer()
                                     .map(|layer| SelectionMask::from_layer(layer, 8));
@@ -703,28 +705,28 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         ui.menu_button("Canvas", |ui| {
                             if ui.button("Resize / Scale Canvas...").clicked() {
                                 state.show_resize_canvas_dialog = true;
-                                state.resize_canvas_w = state.document.width;
-                                state.resize_canvas_h = state.document.height;
+                                state.resize_canvas_w = state.session.document.width;
+                                state.resize_canvas_h = state.session.document.height;
                                 ui.close_menu();
                             }
                             ui.separator();
                             if ui.button("Flip Horizontal").clicked() {
-                                state.document.flip(true);
+                                state.session.document.flip(true);
                                 state.set_status("Flipped horizontally");
                                 ui.close_menu();
                             }
                             if ui.button("Flip Vertical").clicked() {
-                                state.document.flip(false);
+                                state.session.document.flip(false);
                                 state.set_status("Flipped vertically");
                                 ui.close_menu();
                             }
                             if ui.button("Rotate 90° CW").clicked() {
-                                state.document.rotate_90(true);
+                                state.session.document.rotate_90(true);
                                 state.set_status("Rotated 90° CW");
                                 ui.close_menu();
                             }
                             if ui.button("Rotate 180°").clicked() {
-                                state.document.rotate_180();
+                                state.session.document.rotate_180();
                                 state.set_status("Rotated 180°");
                                 ui.close_menu();
                             }
@@ -756,7 +758,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             ui.separator();
                             if ui.button("🔄 Invert Colors (Ctrl+I)").clicked() {
                                 let sel = state.selection.clone();
-                                if let Some(layer) = state.document.active_layer_mut() {
+                                if let Some(layer) = state.session.document.active_layer_mut() {
                                     let before = layer.storage_bytes();
                                     aurelia_core::filter::filter_invert_layer(layer, sel.as_ref());
                                     let cmd = Box::new(
@@ -767,14 +769,14 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             layer.storage_bytes(),
                                         ),
                                     );
-                                    state.history.push(cmd);
+                                    state.session.history.push(cmd);
                                     state.set_status("Inverted Colors");
                                 }
                                 ui.close_menu();
                             }
                             if ui.button("📷 Grayscale").clicked() {
                                 let sel = state.selection.clone();
-                                if let Some(layer) = state.document.active_layer_mut() {
+                                if let Some(layer) = state.session.document.active_layer_mut() {
                                     let before = layer.storage_bytes();
                                     aurelia_core::filter::filter_grayscale_layer(
                                         layer,
@@ -788,14 +790,14 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             layer.storage_bytes(),
                                         ),
                                     );
-                                    state.history.push(cmd);
+                                    state.session.history.push(cmd);
                                     state.set_status("Applied Grayscale");
                                 }
                                 ui.close_menu();
                             }
                             if ui.button("🎞️ Vintage Sepia").clicked() {
                                 let sel = state.selection.clone();
-                                if let Some(layer) = state.document.active_layer_mut() {
+                                if let Some(layer) = state.session.document.active_layer_mut() {
                                     let before = layer.storage_bytes();
                                     aurelia_core::filter::filter_sepia_layer(layer, sel.as_ref());
                                     let cmd = Box::new(
@@ -806,7 +808,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             layer.storage_bytes(),
                                         ),
                                     );
-                                    state.history.push(cmd);
+                                    state.session.history.push(cmd);
                                     state.set_status("Applied Sepia Tone");
                                 }
                                 ui.close_menu();
@@ -935,8 +937,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                 ui.close_menu();
                             }
                             if ui.button("1:1 Actual Size (100% / Ctrl+1)").clicked() {
-                                state.zoom = 1.0;
-                                state.pan = glam::Vec2::ZERO;
+                                state.session.zoom = 1.0;
+                                state.session.pan = glam::Vec2::ZERO;
                                 state.set_status("View reset to 100%");
                                 ui.close_menu();
                             }
@@ -1406,7 +1408,10 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
 
                         metric(
                             ui,
-                            format!("{} × {} px", state.document.width, state.document.height),
+                            format!(
+                                "{} × {} px",
+                                state.session.document.width, state.session.document.height
+                            ),
                             design::TEXT_MUTED,
                         );
                         if state.mask_editing && state.active_mask_available() {
@@ -1417,7 +1422,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         metric(
                             ui,
                             state.document_format_label().to_string(),
-                            if state.document.pixel_format
+                            if state.session.document.pixel_format
                                 == aurelia_core::layer::PixelFormat::Srgb16
                             {
                                 accent_c32
@@ -1438,7 +1443,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         ui.separator();
                         metric(
                             ui,
-                            format!("{}%", (state.zoom * 100.0).round() as i32),
+                            format!("{}%", (state.session.zoom * 100.0).round() as i32),
                             accent_c32,
                         );
                         ui.separator();
@@ -1694,7 +1699,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                     state.create_text_layer_at(pos, None);
                                 }
 
-                                if let Some(active_layer) = state.document.active_layer() {
+                                if let Some(active_layer) = state.session.document.active_layer() {
                                     if active_layer.is_text() {
                                         let rast_btn = egui::Button::new(RichText::new("⎘ Rasterize").size(10.0))
                                             .min_size(Vec2::new(92.0, 24.0));
@@ -1862,12 +1867,12 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                         if let Some((p0, p1)) = state.crop_box {
                                             let min_x = p0.x.min(p1.x).max(0.0) as u32;
                                             let min_y = p0.y.min(p1.y).max(0.0) as u32;
-                                            let max_x = p0.x.max(p1.x).min(state.document.width as f32) as u32;
-                                            let max_y = p0.y.max(p1.y).min(state.document.height as f32) as u32;
+                                            let max_x = p0.x.max(p1.x).min(state.session.document.width as f32) as u32;
+                                            let max_y = p0.y.max(p1.y).min(state.session.document.height as f32) as u32;
                                             let w = max_x.saturating_sub(min_x);
                                             let h = max_y.saturating_sub(min_y);
                                             if w > 10 && h > 10 {
-                                                state.document.resize_canvas(w, h, -(min_x as i32), -(min_y as i32));
+                                                state.session.document.resize_canvas(w, h, -(min_x as i32), -(min_y as i32));
                                                 state.crop_box = None;
                                                 state.brush.tool = ToolType::Brush;
                                                 state.set_status(format!("Cropped to {}×{}", w, h));
@@ -2215,7 +2220,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                     .color(design::CAPTION),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let pct = (state.zoom * 100.0).round() as i32;
+                                let pct = (state.session.zoom * 100.0).round() as i32;
                                 ui.label(
                                     RichText::new(format!("{}%", pct))
                                         .size(10.5)
@@ -2227,8 +2232,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         ui.add_space(2.0);
 
                         // Mini-map Thumbnail with Viewport Rect
-                        let doc_w = state.document.width as f32;
-                        let doc_h = state.document.height as f32;
+                        let doc_w = state.session.document.width as f32;
+                        let doc_h = state.session.document.height as f32;
                         let aspect = if doc_h > 0.0 { doc_w / doc_h } else { 1.0 };
                         let thumb_w = content_w;
                         let thumb_h = (thumb_w / aspect).clamp(70.0, 170.0);
@@ -2241,10 +2246,10 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
 
                         let painter = ui.painter_at(rect);
                         // Background paper frame
-                        let bg_c = if state.document.is_transparent {
+                        let bg_c = if state.session.document.is_transparent {
                             Color32::from_rgb(38, 33, 18)
                         } else {
-                            let [r, g, b] = state.document.paper_rgb8();
+                            let [r, g, b] = state.session.document.paper_rgb8();
                             Color32::from_rgb(r, g, b)
                         };
                         painter.rect_filled(rect, 0.0, bg_c);
@@ -2301,10 +2306,10 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             }
                             if ui.button("100%").on_hover_text("Actual 1:1 Pixel Size, keeping the view centred (Ctrl+1)").clicked() {
                                 // Zoom only: resetting `pan` here threw away the user's position.
-                                state.zoom = 1.0;
+                                state.session.zoom = 1.0;
                             }
                             if ui.button("⟲ Center").on_hover_text("Reset Pan to Center").clicked() {
-                                state.pan = glam::Vec2::ZERO;
+                                state.session.pan = glam::Vec2::ZERO;
                             }
                             let flip_label = if state.flip_view_horizontal { "⇄ Unflip" } else { "⇄ Flip (H)" };
                             if ui.button(flip_label).on_hover_text("Flip Canvas View Horizontally").clicked() {
@@ -2313,9 +2318,9 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         });
 
                         // Zoom Slider
-                        let mut zoom_pct = (state.zoom * 100.0).round() as i32;
+                        let mut zoom_pct = (state.session.zoom * 100.0).round() as i32;
                         if ui.add(egui::Slider::new(&mut zoom_pct, 5..=800).text("Zoom %").suffix("%")).changed() {
-                            state.zoom = (zoom_pct as f32 / 100.0).clamp(0.05, 8.0);
+                            state.session.zoom = (zoom_pct as f32 / 100.0).clamp(0.05, 8.0);
                         }
 
                         ui.add_space(6.0);
@@ -2547,12 +2552,12 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         });
                     });
 
-                    let active_id = state.document.active_layer_id;
-                    let layer_count = state.document.layers.len();
+                    let active_id = state.session.document.active_layer_id;
+                    let layer_count = state.session.document.layers.len();
 
                     // Collect all group IDs for the parent assignment selector
                     let group_options: Vec<(u64, String)> = state
-                        .document
+                        .session.document
                         .layers
                         .iter()
                         .filter(|l| l.is_group())
@@ -2565,21 +2570,21 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     // mutating document.layers mid-iteration invalidates the index the row is reading.
                     let mut layer_commands: Vec<LayerCommand> = Vec::new();
                     for i in (0..layer_count).rev() {
-                        let layer_id = state.document.layers[i].id;
+                        let layer_id = state.session.document.layers[i].id;
                         let is_active = layer_id == active_id;
-                        let is_group = state.document.layers[i].is_group();
-                        let is_adj = state.document.layers[i].is_adjustment();
-                        let is_text = state.document.layers[i].is_text();
-                        let is_ref = state.document.layers[i].is_reference;
-                        let is_clip = state.document.layers[i].clipping_mask;
+                        let is_group = state.session.document.layers[i].is_group();
+                        let is_adj = state.session.document.layers[i].is_adjustment();
+                        let is_text = state.session.document.layers[i].is_text();
+                        let is_ref = state.session.document.layers[i].is_reference;
+                        let is_clip = state.session.document.layers[i].clipping_mask;
 
                         // Calculate depth and check if any ancestor is collapsed
                         let mut depth = 0usize;
                         let mut is_hidden_by_collapse = false;
-                        let mut curr_parent = state.document.layers[i].parent_id;
+                        let mut curr_parent = state.session.document.layers[i].parent_id;
                         while let Some(pid) = curr_parent {
                             depth += 1;
-                            if let Some(parent_layer) = state.document.get_layer(pid) {
+                            if let Some(parent_layer) = state.session.document.get_layer(pid) {
                                 if !parent_layer.is_expanded {
                                     is_hidden_by_collapse = true;
                                     break;
@@ -2638,9 +2643,9 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                     ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
                                         // Visibility toggle
-                                        let vis_icon = if state.document.layers[i].visible { "👁" } else { "⊘" };
+                                        let vis_icon = if state.session.document.layers[i].visible { "👁" } else { "⊘" };
                                         if ui.button(vis_icon).clicked() {
-                                            let next = !state.document.layers[i].visible;
+                                            let next = !state.session.document.layers[i].visible;
                                             state.edit_layer_discrete(layer_id, "Layer Visibility", |layer| {
                                                 layer.visible = next;
                                             });
@@ -2650,16 +2655,16 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             .on_hover_text("Select this layer for editing")
                                             .clicked()
                                         {
-                                            state.document.active_layer_id = layer_id;
+                                            state.session.document.active_layer_id = layer_id;
                                         }
 
                                         if is_group {
                                             // Folder collapse/expand toggle
-                                            let fold_icon = if state.document.layers[i].is_expanded { "▼" } else { "▶" };
+                                            let fold_icon = if state.session.document.layers[i].is_expanded { "▼" } else { "▶" };
                                             if ui.small_button(fold_icon).clicked() {
-                                                state.document.layers[i].is_expanded = !state.document.layers[i].is_expanded;
+                                                state.session.document.layers[i].is_expanded = !state.session.document.layers[i].is_expanded;
                                             }
-                                            let folder_icon = if state.document.layers[i].is_expanded { "📂" } else { "📁" };
+                                            let folder_icon = if state.session.document.layers[i].is_expanded { "📂" } else { "📁" };
                                             ui.label(RichText::new(folder_icon).size(11.0));
                                         } else if depth > 0 {
                                             ui.label(RichText::new("└").size(10.0).color(Color32::from_rgb(145, 133, 100)));
@@ -2672,7 +2677,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             ui.label(RichText::new("⭐").size(10.0));
                                         }
                                         if is_adj {
-                                            if let Some(adj) = &state.document.layers[i].adjustment {
+                                            if let Some(adj) = &state.session.document.layers[i].adjustment {
                                                 ui.label(RichText::new(adj.adjustment_type.badge()).size(9.0).strong().color(accent_c32));
                                             }
                                         }
@@ -2681,7 +2686,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                         }
                                         // Only 16-bit layers get a badge: on a normal document
                                         // every row would carry the same noise.
-                                        if state.document.layers[i].format()
+                                        if state.session.document.layers[i].format()
                                             != aurelia_core::layer::PixelFormat::Srgb8
                                         {
                                             ui.label(
@@ -2695,12 +2700,12 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
 
                                         // Editable Layer/Group Name — takes the space that is left.
                                         {
-                                            let mask_state = state.document.layers[i]
+                                            let mask_state = state.session.document.layers[i]
                                                 .mask
                                                 .as_ref()
                                                 .map(|mask| mask.enabled);
                                             if let Some(mask_enabled) = mask_state {
-                                                let active = state.document.active_layer_id == layer_id;
+                                                let active = state.session.document.active_layer_id == layer_id;
                                                 let editing = active && state.mask_editing;
                                                 let color = if editing {
                                                     design::GOLD
@@ -2723,7 +2728,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                                     "Has a disabled layer mask"
                                                 });
                                                 if response.clicked() {
-                                                    state.document.active_layer_id = layer_id;
+                                                    state.session.document.active_layer_id = layer_id;
                                                     state.mask_editing = !editing;
                                                     state.mask_overlay_dirty = true;
                                                     state.set_status(if editing {
@@ -2735,12 +2740,12 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             }
                                         }
                                         let name_w = (ui.available_width() - 92.0).clamp(48.0, 150.0);
-                                        let name_edit = egui::TextEdit::singleline(&mut state.document.layers[i].name)
+                                        let name_edit = egui::TextEdit::singleline(&mut state.session.document.layers[i].name)
                                             .desired_width(name_w);
                                         let response = ui.add(name_edit);
                                         if response.changed() {
                                             aurelia_core::layer::truncate_layer_name(
-                                                &mut state.document.layers[i].name,
+                                                &mut state.session.document.layers[i].name,
                                             );
                                         }
                                         if response.gained_focus() {
@@ -2750,7 +2755,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             state.commit_layer_property_edit();
                                         }
                                         if response.clicked() || response.gained_focus() {
-                                            state.document.active_layer_id = layer_id;
+                                            state.session.document.active_layer_id = layer_id;
                                             if is_text {
                                                 state.select_text_layer(layer_id);
                                             }
@@ -2791,7 +2796,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                                         state.active_adjustment_modal = Some(layer_id);
                                                     }
                                                 }
-                                                if state.document.layers[i].parent_id.is_some() {
+                                                if state.session.document.layers[i].parent_id.is_some() {
                                                     if ui.button("⮯").on_hover_text("Remove from folder (move to top level)").clicked() {
                                                         state.edit_layer_discrete(layer_id, "Remove From Folder", |layer| layer.parent_id = None);
                                                     }
@@ -2808,16 +2813,16 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                                 ui.label(RichText::new("Blend:").size(9.5).color(Color32::from_rgb(172, 161, 130)));
                                                 egui::ComboBox::from_id_source(format!("blend_mode_{}", layer_id))
                                                     .width(132.0)
-                                                    .selected_text(state.document.layers[i].blend_mode.label())
+                                                    .selected_text(state.session.document.layers[i].blend_mode.label())
                                                     .show_ui(ui, |ui| {
                                                         for &mode in aurelia_core::blend::BlendMode::ALL {
-                                                            if ui.selectable_value(&mut state.document.layers[i].blend_mode, mode, mode.label()).clicked() {
+                                                            if ui.selectable_value(&mut state.session.document.layers[i].blend_mode, mode, mode.label()).clicked() {
                                                                 ctx.request_repaint();
                                                             }
                                                         }
                                                     });
                                             });
-                                            blend_new = state.document.layers[i].blend_mode;
+                                            blend_new = state.session.document.layers[i].blend_mode;
                                             if let Some(before) = blend_before {
                                                 if before.blend_mode != blend_new {
                                                     state.record_layer_discrete(layer_id, "Blend Mode", before);
@@ -2826,7 +2831,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                         }
 
                                         ui.horizontal(|ui| {
-                                            let response = ui.add(egui::Slider::new(&mut state.document.layers[i].opacity, 0.0..=1.0).text("Opacity"));
+                                            let response = ui.add(egui::Slider::new(&mut state.session.document.layers[i].opacity, 0.0..=1.0).text("Opacity"));
                                             if response.drag_started() {
                                                 state.begin_layer_property_edit(layer_id, "Layer Opacity");
                                             }
@@ -2842,8 +2847,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                         // Layer mask controls. Masks are non-destructive: they
                                         // only scale alpha while compositing and can be
                                         // disabled without being thrown away.
-                                        let has_mask = state.document.layers[i].mask.is_some();
-                                        let mask_on = state.document.layers[i]
+                                        let has_mask = state.session.document.layers[i].mask.is_some();
+                                        let mask_on = state.session.document.layers[i]
                                             .mask
                                             .as_ref()
                                             .map(|m| m.enabled)
@@ -2881,7 +2886,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
 
                                         if is_adj {
                                             ui.horizontal(|ui| {
-                                                let mut clip_flag = state.document.layers[i].clipping_mask;
+                                                let mut clip_flag = state.session.document.layers[i].clipping_mask;
                                                 if ui.checkbox(&mut clip_flag, "Clip").changed() {
                                                     state.edit_layer_discrete(layer_id, "Layer Flags", |layer| layer.clipping_mask = clip_flag);
                                                 }
@@ -2894,7 +2899,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             if !group_options.is_empty() {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("📁 In:").size(10.0).color(Color32::from_rgb(172, 161, 130)));
-                                                    let current_parent_id = state.document.layers[i].parent_id;
+                                                    let current_parent_id = state.session.document.layers[i].parent_id;
                                                     let current_name = current_parent_id
                                                         .and_then(|pid| group_options.iter().find(|(gid, _)| *gid == pid).map(|(_, n)| n.as_str()))
                                                         .unwrap_or("Root");
@@ -2927,21 +2932,21 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             });
                                         } else if !is_group {
                                             ui.horizontal(|ui| {
-                                                let mut alpha_locked_flag = state.document.layers[i].alpha_locked;
+                                                let mut alpha_locked_flag = state.session.document.layers[i].alpha_locked;
                                                 if ui.checkbox(&mut alpha_locked_flag, "α Lock").changed() {
                                                     state.edit_layer_discrete(layer_id, "Layer Flags", |layer| layer.alpha_locked = alpha_locked_flag);
                                                 }
-                                                let mut clip_flag = state.document.layers[i].clipping_mask;
+                                                let mut clip_flag = state.session.document.layers[i].clipping_mask;
                                                 if ui.checkbox(&mut clip_flag, "Clip").changed() {
                                                     state.edit_layer_discrete(layer_id, "Layer Flags", |layer| layer.clipping_mask = clip_flag);
                                                 }
-                                                let mut locked_flag = state.document.layers[i].locked;
+                                                let mut locked_flag = state.session.document.layers[i].locked;
                                                 if ui.checkbox(&mut locked_flag, "Lock").changed() {
                                                     state.edit_layer_discrete(layer_id, "Layer Flags", |layer| layer.locked = locked_flag);
                                                 }
                                             });
                                             ui.horizontal(|ui| {
-                                                let mut reference_flag = state.document.layers[i].is_reference;
+                                                let mut reference_flag = state.session.document.layers[i].is_reference;
                                                 if ui.checkbox(&mut reference_flag, "Ref Boundary").changed() {
                                                     state.edit_layer_discrete(layer_id, "Layer Flags", |layer| layer.is_reference = reference_flag);
                                                 }
@@ -2951,7 +2956,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             if !group_options.is_empty() {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("📁 In:").size(10.0).color(Color32::from_rgb(172, 161, 130)));
-                                                    let current_parent_id = state.document.layers[i].parent_id;
+                                                    let current_parent_id = state.session.document.layers[i].parent_id;
                                                     let current_name = current_parent_id
                                                         .and_then(|pid| group_options.iter().find(|(gid, _)| *gid == pid).map(|(_, n)| n.as_str()))
                                                         .unwrap_or("Root");
@@ -2988,7 +2993,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             }
                             LayerCommand::MoveUp(id) | LayerCommand::MoveDown(id) => {
                                 let Some(from_index) = state
-                                    .document
+                                    .session.document
                                     .layers
                                     .iter()
                                     .position(|layer| layer.id == id)
@@ -2996,7 +3001,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                     continue;
                                 };
                                 let to_index = if matches!(command, LayerCommand::MoveUp(_)) {
-                                    (from_index + 1).min(state.document.layers.len() - 1)
+                                    (from_index + 1).min(state.session.document.layers.len() - 1)
                                 } else {
                                     from_index.saturating_sub(1)
                                 };
@@ -3008,8 +3013,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             to_index,
                                         },
                                     );
-                                    state.history.push(command);
-                                    state.document.move_layer(id, to_index as i32 - from_index as i32);
+                                    state.session.history.push(command);
+                                    state.session.document.move_layer(id, to_index as i32 - from_index as i32);
                                 }
                             }
                             LayerCommand::Ungroup(id) => {
@@ -3046,18 +3051,18 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     // so every change is visible immediately and undoable as one step per
                     // gesture.
                     {
-                        let active_id = state.document.active_layer_id;
+                        let active_id = state.session.document.active_layer_id;
                         // Leaving the layer (or selecting a group) ends the open gesture, so its
                         // change stays undoable instead of lingering as an uncommitted edit.
                         state.finish_layer_style_edit_if_inactive(active_id);
                         let stylable = state
-                            .document
+                            .session.document
                             .get_layer(active_id)
                             .is_some_and(|layer| layer.is_raster() || layer.is_text());
                         if stylable {
                             design::section(ui, "LAYER STYLES");
                             let mut styles = state
-                                .document
+                                .session.document
                                 .get_layer(active_id)
                                 .map(|layer| layer.styles.clone())
                                 .unwrap_or_default();
@@ -3200,7 +3205,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
 
                             if changed {
                                 state.begin_layer_style_edit(active_id);
-                                if let Some(layer) = state.document.get_layer_mut(active_id) {
+                                if let Some(layer) = state.session.document.get_layer_mut(active_id) {
                                     layer.styles = styles;
                                 }
                                 state.mark_canvas_dirty();
@@ -3354,8 +3359,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                 ui.label(
                                     RichText::new(format!(
                                         "{} / {}",
-                                        format_bytes(state.history.total_retained_bytes()),
-                                        format_bytes(state.history.max_bytes())
+                                        format_bytes(state.session.history.total_retained_bytes()),
+                                        format_bytes(state.session.history.max_bytes())
                                     ))
                                     .size(9.5)
                                     .family(fonts::display())
@@ -3363,17 +3368,17 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                 )
                                 .on_hover_text(format!(
                                     "{} undoable step(s), {} redoable; limits: {} steps, {} bytes",
-                                    state.history.undo_entries().len(),
-                                    state.history.redo_entries().len(),
-                                    state.history.max_history(),
-                                    state.history.max_bytes()
+                                    state.session.history.undo_entries().len(),
+                                    state.session.history.redo_entries().len(),
+                                    state.session.history.max_history(),
+                                    state.session.history.max_bytes()
                                 ));
                             });
                         });
                         ui.add_space(2.0);
 
-                        let undo_entries = state.history.undo_entries();
-                        let redo_entries = state.history.redo_entries();
+                        let undo_entries = state.session.history.undo_entries();
+                        let redo_entries = state.session.history.redo_entries();
                         if undo_entries.is_empty() && redo_entries.is_empty() {
                             ui.label(
                                 RichText::new("No edit history yet")
@@ -3417,8 +3422,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     ui.horizontal(|ui| {
                         if op(ui, "Resize / Scale…") {
                             state.show_resize_canvas_dialog = true;
-                            state.resize_canvas_w = state.document.width;
-                            state.resize_canvas_h = state.document.height;
+                            state.resize_canvas_w = state.session.document.width;
+                            state.resize_canvas_h = state.session.document.height;
                         }
                         if op(ui, "⛶ Fit") {
                             let (sw, sh) = screen_px(ctx);
@@ -3431,22 +3436,22 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
 
                     ui.horizontal(|ui| {
                         if op(ui, "Flip H") {
-                            state.document.flip(true);
+                            state.session.document.flip(true);
                             state.set_status("Flipped horizontally");
                         }
                         if op(ui, "Flip V") {
-                            state.document.flip(false);
+                            state.session.document.flip(false);
                             state.set_status("Flipped vertically");
                         }
                         if op(ui, "⟳ 90°") {
-                            state.document.rotate_90(true);
+                            state.session.document.rotate_90(true);
                             state.set_status("Rotated 90° CW");
                         }
                     });
 
                     ui.horizontal(|ui| {
                         if op(ui, "Rotate 180°") {
-                            state.document.rotate_180();
+                            state.session.document.rotate_180();
                             state.set_status("Rotated 180°");
                         }
                         if op(ui, "Flip view") {
@@ -3455,19 +3460,19 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     });
 
                     ui.add_space(6.0);
-                    if ui.checkbox(&mut state.document.is_transparent, "Transparent canvas").changed() {
+                    if ui.checkbox(&mut state.session.document.is_transparent, "Transparent canvas").changed() {
                         ctx.request_repaint();
                     }
-                    if !state.document.is_transparent {
-                        let mut lum = state.document.background_value as f32;
+                    if !state.session.document.is_transparent {
+                        let mut lum = state.session.document.background_value as f32;
                         if design::slider_row(ui, "Background", &mut lum, 0.0..=255.0, 1.0, 0, "") {
-                            state.document.background_value = lum.round().clamp(0.0, 255.0) as u8;
+                            state.session.document.background_value = lum.round().clamp(0.0, 255.0) as u8;
                             ctx.request_repaint();
                         }
                     }
 
                     design::section(ui, "DOCUMENT COLOR");
-                    let icc_len = state.document.icc_profile().map(|bytes| bytes.len());
+                    let icc_len = state.session.document.icc_profile().map(|bytes| bytes.len());
                     let status = match icc_len {
                         Some(len) => format!("Tagged ICC ({len} bytes); pixels unchanged by attach"),
                         None => "Untagged (treated as sRGB)".to_string(),
@@ -3483,7 +3488,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                 Some(PendingFileAction::AttachIccProfile);
                         }
                         if icc_len.is_some() && ui.small_button("Clear").clicked() {
-                            state.document.clear_icc_profile();
+                            state.session.document.clear_icc_profile();
                             state.mark_canvas_dirty();
                             state.set_status("Cleared colour profile (untagged sRGB)");
                         }
@@ -3754,7 +3759,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         let (nw, nh) = (state.resize_canvas_w, state.resize_canvas_h);
                         if nw > 0 && nh > 0 {
                             if state.resize_scale_mode {
-                                state.document.scale_canvas_with_styles(
+                                state.session.document.scale_canvas_with_styles(
                                     nw,
                                     nh,
                                     state.resize_bilinear,
@@ -3764,13 +3769,13 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             } else {
                                 let (ox, oy) = if state.resize_anchor_center {
                                     (
-                                        (nw as i32 - state.document.width as i32) / 2,
-                                        (nh as i32 - state.document.height as i32) / 2,
+                                        (nw as i32 - state.session.document.width as i32) / 2,
+                                        (nh as i32 - state.session.document.height as i32) / 2,
                                     )
                                 } else {
                                     (0, 0)
                                 };
-                                state.document.resize_canvas(nw, nh, ox, oy);
+                                state.session.document.resize_canvas(nw, nh, ox, oy);
                                 state.set_status(format!("Resized canvas bounds to {}×{}", nw, nh));
                             }
                         }
@@ -3853,8 +3858,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                         }
                                     });
 
-                                    let doc_w_f = state.document.width as f32;
-                                    let doc_h_f = state.document.height as f32;
+                                    let doc_w_f = state.session.document.width as f32;
+                                    let doc_h_f = state.session.document.height as f32;
                                     ui.add(egui::Slider::new(&mut state.tracing_pos.x, -doc_w_f..=doc_w_f).text("Offset X (px)"));
                                     ui.add(egui::Slider::new(&mut state.tracing_pos.y, -doc_h_f..=doc_h_f).text("Offset Y (px)"));
                                 });
@@ -4126,7 +4131,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             if changed || state.filter_preview_active {
                 if let (Some(orig), Some(layer)) = (
                     &state.filter_original_pixels,
-                    state.document.active_layer_mut(),
+                    state.session.document.active_layer_mut(),
                 ) {
                     layer.write_storage_bytes(0, orig);
                     if state.filter_preview_active {
@@ -4193,7 +4198,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             if changed || state.filter_preview_active {
                 if let (Some(orig), Some(layer)) = (
                     &state.filter_original_pixels,
-                    state.document.active_layer_mut(),
+                    state.session.document.active_layer_mut(),
                 ) {
                     layer.write_storage_bytes(0, orig);
                     if state.filter_preview_active {
@@ -4265,7 +4270,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             if changed || state.filter_preview_active {
                 if let (Some(orig), Some(layer)) = (
                     &state.filter_original_pixels,
-                    state.document.active_layer_mut(),
+                    state.session.document.active_layer_mut(),
                 ) {
                     layer.write_storage_bytes(0, orig);
                     if state.filter_preview_active {
@@ -4329,7 +4334,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         {
                             if let (Some(orig), Some(layer)) = (
                                 &state.filter_original_pixels,
-                                state.document.active_layer_mut(),
+                                state.session.document.active_layer_mut(),
                             ) {
                                 layer.write_storage_bytes(0, orig);
                                 aurelia_core::filter::filter_threshold_layer(
@@ -4350,7 +4355,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             if changed || state.filter_preview_active {
                 if let (Some(orig), Some(layer)) = (
                     &state.filter_original_pixels,
-                    state.document.active_layer_mut(),
+                    state.session.document.active_layer_mut(),
                 ) {
                     layer.write_storage_bytes(0, orig);
                     if state.filter_preview_active {
@@ -4409,7 +4414,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             if changed || state.filter_preview_active {
                 if let (Some(orig), Some(layer)) = (
                     &state.filter_original_pixels,
-                    state.document.active_layer_mut(),
+                    state.session.document.active_layer_mut(),
                 ) {
                     layer.write_storage_bytes(0, orig);
                     if state.filter_preview_active {
@@ -4487,7 +4492,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         {
                             if let (Some(orig), Some(layer)) = (
                                 &state.filter_original_pixels,
-                                state.document.active_layer_mut(),
+                                state.session.document.active_layer_mut(),
                             ) {
                                 layer.write_storage_bytes(0, orig);
                                 aurelia_core::filter::filter_unsharp_mask_layer(
@@ -4510,7 +4515,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             if changed || state.filter_preview_active {
                 if let (Some(orig), Some(layer)) = (
                     &state.filter_original_pixels,
-                    state.document.active_layer_mut(),
+                    state.session.document.active_layer_mut(),
                 ) {
                     layer.write_storage_bytes(0, orig);
                     if state.filter_preview_active {
@@ -4575,7 +4580,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             if changed || state.filter_preview_active {
                 if let (Some(orig), Some(layer)) = (
                     &state.filter_original_pixels,
-                    state.document.active_layer_mut(),
+                    state.session.document.active_layer_mut(),
                 ) {
                     layer.write_storage_bytes(0, orig);
                     if state.filter_preview_active {
@@ -4660,7 +4665,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         {
                             if let (Some(orig), Some(layer)) = (
                                 &state.filter_original_pixels,
-                                state.document.active_layer_mut(),
+                                state.session.document.active_layer_mut(),
                             ) {
                                 layer.write_storage_bytes(0, orig);
                                 aurelia_core::filter::filter_chromatic_aberration_layer(
@@ -4682,7 +4687,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             if changed || state.filter_preview_active {
                 if let (Some(orig), Some(layer)) = (
                     &state.filter_original_pixels,
-                    state.document.active_layer_mut(),
+                    state.session.document.active_layer_mut(),
                 ) {
                     layer.write_storage_bytes(0, orig);
                     if state.filter_preview_active {
@@ -5280,6 +5285,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
     if state.mask_editing && state.mask_overlay {
         if state.mask_overlay_dirty {
             let image = state
+                .session
                 .document
                 .active_layer()
                 .and_then(|layer| layer.mask.as_ref())
@@ -5309,7 +5315,10 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             let (win_w, win_h) = screen_px(ctx);
             let p0 = state.canvas_to_ui(glam::Vec2::ZERO, win_w, win_h);
             let p1 = state.canvas_to_ui(
-                glam::Vec2::new(state.document.width as f32, state.document.height as f32),
+                glam::Vec2::new(
+                    state.session.document.width as f32,
+                    state.session.document.height as f32,
+                ),
                 win_w,
                 win_h,
             );
@@ -5366,10 +5375,11 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
     // ── 9.5.5 GIMP-STYLE INTERACTIVE ON-CANVAS TEXT BOX & FLOATING HUD TOOLBAR ──
     let active_text_config = if let Some(active_id) = state.active_text_layer_id {
         state
+            .session
             .document
             .get_layer(active_id)
             .and_then(|l| l.text.clone())
-    } else if let Some(active_layer) = state.document.active_layer() {
+    } else if let Some(active_layer) = state.session.document.active_layer() {
         if active_layer.is_text() {
             active_layer.text.clone()
         } else {
@@ -5968,11 +5978,12 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                 // reason an export is refused is visible before the button is pressed.
                 let limits = aurelia_io::ExportLimits::default();
                 let frame_count = state.timeline.frames.len();
-                let per_frame_bytes =
-                    (state.document.width as u64) * (state.document.height as u64) * 4;
+                let per_frame_bytes = (state.session.document.width as u64)
+                    * (state.session.document.height as u64)
+                    * 4;
                 let total_bytes = per_frame_bytes.saturating_mul(frame_count as u64);
-                let over_limit = state.document.width > limits.max_dimension
-                    || state.document.height > limits.max_dimension
+                let over_limit = state.session.document.width > limits.max_dimension
+                    || state.session.document.height > limits.max_dimension
                     || frame_count > limits.max_frames
                     || total_bytes > limits.max_total_bytes;
 
@@ -6063,11 +6074,11 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             )
                             .clicked()
                         {
-                            state.timeline.sync_from_document(&state.document);
-                            let w = state.document.width;
-                            let h = state.document.height;
-                            let bg_val = state.document.background_value;
-                            let inc_bg = !state.document.is_transparent;
+                            state.timeline.sync_from_document(&state.session.document);
+                            let w = state.session.document.width;
+                            let h = state.session.document.height;
+                            let bg_val = state.session.document.background_value;
+                            let inc_bg = !state.session.document.is_transparent;
 
                             let out_dir = std::path::PathBuf::from("exports");
                             let _ = std::fs::create_dir_all(&out_dir);
@@ -6163,7 +6174,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
         state.begin_layer_property_edit(adj_id, "Adjustment Layer");
         let mut close_modal = false;
         let mut title = "✨ Adjustment Layer Settings".to_string();
-        if let Some(layer) = state.document.get_layer(adj_id) {
+        if let Some(layer) = state.session.document.get_layer(adj_id) {
             if let Some(adj) = &layer.adjustment {
                 title = format!("✨ {} ({})", adj.adjustment_type.name(), layer.name);
             }
@@ -6177,7 +6188,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             .resizable(false)
             .default_pos(egui::pos2(ctx.screen_rect().width() - 560.0, 60.0))
             .show(ctx, |ui| {
-                if let Some(layer) = state.document.get_layer_mut(adj_id) {
+                if let Some(layer) = state.session.document.get_layer_mut(adj_id) {
                     if let Some(adj) = &mut layer.adjustment {
                         match &mut adj.adjustment_type {
                             aurelia_core::layer::AdjustmentType::BrightnessContrast { brightness, contrast } => {
@@ -6282,8 +6293,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         {
                             state.perspective.reset_preset(
                                 aurelia_core::perspective::PerspectiveType::OnePoint,
-                                state.document.width,
-                                state.document.height,
+                                state.session.document.width,
+                                state.session.document.height,
                             );
                         }
                         if ui
@@ -6295,8 +6306,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         {
                             state.perspective.reset_preset(
                                 aurelia_core::perspective::PerspectiveType::TwoPoint,
-                                state.document.width,
-                                state.document.height,
+                                state.session.document.width,
+                                state.session.document.height,
                             );
                         }
                         if ui
@@ -6308,8 +6319,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         {
                             state.perspective.reset_preset(
                                 aurelia_core::perspective::PerspectiveType::ThreePoint,
-                                state.document.width,
-                                state.document.height,
+                                state.session.document.width,
+                                state.session.document.height,
                             );
                         }
                     });
@@ -6359,7 +6370,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                 .strong()
                                 .color(accent_c32),
                         );
-                        let doc_h = state.document.height as f32;
+                        let doc_h = state.session.document.height as f32;
                         ui.add(
                             egui::Slider::new(
                                 &mut state.perspective.horizon_y,
@@ -6439,9 +6450,10 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
 
                         ui.add_space(6.0);
                         if ui.button("Reset Vanishing Points to Center").clicked() {
-                            state
-                                .perspective
-                                .init_for_canvas(state.document.width, state.document.height);
+                            state.perspective.init_for_canvas(
+                                state.session.document.width,
+                                state.session.document.height,
+                            );
                         }
                     }
                 });
@@ -6851,9 +6863,10 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                 ui.label(
                     RichText::new(format!(
                         "Currently using {} of {} in {} step(s)",
-                        format_bytes(state.history.total_retained_bytes()),
-                        format_bytes(state.history.max_bytes()),
-                        state.history.undo_entries().len() + state.history.redo_entries().len()
+                        format_bytes(state.session.history.total_retained_bytes()),
+                        format_bytes(state.session.history.max_bytes()),
+                        state.session.history.undo_entries().len()
+                            + state.session.history.redo_entries().len()
                     ))
                     .size(9.0)
                     .color(design::TEXT_MUTED),
@@ -7116,8 +7129,8 @@ fn paint_guides(ctx: &egui::Context, state: &AppState) {
         egui::pos2(vx0 as f32 / ppp, vy0 as f32 / ppp),
         egui::pos2(vx1 as f32 / ppp, vy1 as f32 / ppp),
     );
-    let doc_w = state.document.width as f32;
-    let doc_h = state.document.height as f32;
+    let doc_w = state.session.document.width as f32;
+    let doc_h = state.session.document.height as f32;
     let canvas_min = state.canvas_to_ui(glam::Vec2::ZERO, win_w, win_h);
     let canvas_max = state.canvas_to_ui(glam::Vec2::new(doc_w, doc_h), win_w, win_h);
     let paper = egui::Rect::from_min_max(
@@ -7530,7 +7543,12 @@ fn paint_ruler_numbers(ctx: &egui::Context, state: &AppState) {
 
     if !state.show_ui_panels
         || !state.show_rulers
-        || state.document.width.max(state.document.height) == 0
+        || state
+            .session
+            .document
+            .width
+            .max(state.session.document.height)
+            == 0
     {
         return;
     }
@@ -7545,11 +7563,11 @@ fn paint_ruler_numbers(ctx: &egui::Context, state: &AppState) {
 
     let vp = state.viewport_rect(win_w, win_h);
     let offset = state.viewport_center_offset();
-    let doc_w = state.document.width as f32;
-    let doc_h = state.document.height as f32;
-    let zoom = state.zoom.max(0.02);
-    let centre_x = win_w as f32 * 0.5 + state.pan.x + offset.x;
-    let centre_y = win_h as f32 * 0.5 + state.pan.y + offset.y;
+    let doc_w = state.session.document.width as f32;
+    let doc_h = state.session.document.height as f32;
+    let zoom = state.session.zoom.max(0.02);
+    let centre_x = win_w as f32 * 0.5 + state.session.pan.x + offset.x;
+    let centre_y = win_h as f32 * 0.5 + state.session.pan.y + offset.y;
 
     let strip = design::RULER_PX;
     let font = egui::FontId::new(10.0, egui::FontFamily::Proportional);

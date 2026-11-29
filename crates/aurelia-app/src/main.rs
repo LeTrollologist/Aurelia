@@ -736,11 +736,12 @@ fn hit_test_text_handle(
 ) -> Option<usize> {
     let active_id = state.active_text_layer_id.or_else(|| {
         state
+            .session
             .document
             .active_layer()
             .and_then(|l| if l.is_text() { Some(l.id) } else { None })
     })?;
-    let layer = state.document.get_layer(active_id)?;
+    let layer = state.session.document.get_layer(active_id)?;
     let config = layer.text.as_ref()?;
 
     let (measured_w, measured_h) = if let Some(font) = &state.text_font {
@@ -799,7 +800,7 @@ fn hit_test_text_layer_at(
     state: &aurelia_ui::state::AppState,
     canvas_pos: glam::Vec2,
 ) -> Option<aurelia_core::layer::LayerId> {
-    for layer in state.document.layers.iter().rev() {
+    for layer in state.session.document.layers.iter().rev() {
         if !layer.visible || !layer.is_text() {
             continue;
         }
@@ -844,7 +845,7 @@ fn hit_test_text_layer_at(
             // Slack so the box edge and just outside it still grab the layer instead of
             // starting a new one. It is specified in screen pixels and converted back to
             // canvas units, so it stays grabbable when zoomed out.
-            let hit_slack = 8.0 / state.zoom.max(0.05);
+            let hit_slack = 8.0 / state.session.zoom.max(0.05);
             if canvas_pos.x >= min_x - hit_slack
                 && canvas_pos.x <= max_x + hit_slack
                 && canvas_pos.y >= min_y - hit_slack
@@ -903,8 +904,8 @@ impl AureliaDesktopApp {
         let canvas = self.state.screen_to_canvas(screen_pos, win_w, win_h);
         self.state.add_guide(orientation);
         let index = self.state.guides.len() - 1;
-        let doc_w = self.state.document.width as f32;
-        let doc_h = self.state.document.height as f32;
+        let doc_w = self.state.session.document.width as f32;
+        let doc_h = self.state.session.document.height as f32;
         self.state.guides[index].position = match orientation {
             aurelia_ui::state::GuideOrientation::Horizontal => canvas.y.clamp(0.0, doc_h),
             aurelia_ui::state::GuideOrientation::Vertical => canvas.x.clamp(0.0, doc_w),
@@ -919,8 +920,14 @@ impl AureliaDesktopApp {
     fn layer_at_canvas(&self, pos: Vec2) -> Option<u64> {
         let x = pos.x.floor() as i32;
         let y = pos.y.floor() as i32;
-        for layer in self.state.document.layers.iter().rev() {
-            if !self.state.document.is_layer_effective_visible(layer.id) || layer.locked {
+        for layer in self.state.session.document.layers.iter().rev() {
+            if !self
+                .state
+                .session
+                .document
+                .is_layer_effective_visible(layer.id)
+                || layer.locked
+            {
                 continue;
             }
             if !layer.is_raster() && !layer.is_text() {
@@ -957,8 +964,8 @@ impl AureliaDesktopApp {
         if !self.state.snap_enabled {
             return;
         }
-        let w = self.state.document.width as f32;
-        let h = self.state.document.height as f32;
+        let w = self.state.session.document.width as f32;
+        let h = self.state.session.document.height as f32;
         self.snap_x.extend([0.0, w * 0.5, w]);
         self.snap_y.extend([0.0, h * 0.5, h]);
 
@@ -979,10 +986,14 @@ impl AureliaDesktopApp {
         }
 
         if self.state.snap_to_layers {
-            for layer in &self.state.document.layers {
+            for layer in &self.state.session.document.layers {
                 if Some(layer.id) == exclude_layer
                     || layer.locked
-                    || !self.state.document.is_layer_effective_visible(layer.id)
+                    || !self
+                        .state
+                        .session
+                        .document
+                        .is_layer_effective_visible(layer.id)
                 {
                     continue;
                 }
@@ -1014,13 +1025,14 @@ impl AureliaDesktopApp {
         };
         let Some((base_x, base_y)) = self
             .state
+            .session
             .document
             .get_layer(layer_id)
             .map(|layer| (layer.offset_x, layer.offset_y))
         else {
             return;
         };
-        let threshold = 6.0 / self.state.zoom.max(0.01);
+        let threshold = 6.0 / self.state.session.zoom.max(0.01);
         let x0 = min_x as f32 + base_x as f32;
         let x1 = max_x as f32 + base_x as f32;
         let y0 = min_y as f32 + base_y as f32;
@@ -1079,7 +1091,7 @@ impl AureliaDesktopApp {
                 }
             }
         }
-        if let Some(layer) = self.state.document.get_layer_mut(layer_id) {
+        if let Some(layer) = self.state.session.document.get_layer_mut(layer_id) {
             if let Some((delta, _)) = best_x {
                 layer.offset_x += delta.round() as i32;
             }
@@ -1114,7 +1126,7 @@ impl AureliaDesktopApp {
         if !self.state.snap_enabled || alt {
             return point;
         }
-        let threshold = 6.0 / self.state.zoom.max(0.01);
+        let threshold = 6.0 / self.state.session.zoom.max(0.01);
         let mut snapped = point;
         if let Some(target) = Self::nearest_snap(point.x, &self.snap_x, threshold) {
             snapped.x = target;
@@ -1169,7 +1181,7 @@ impl AureliaDesktopApp {
         if let Some(ruler) = self.state.straight_ruler {
             if self.state.snap_enabled && self.state.snap_to_ruler && ruler.covers_projection(point)
             {
-                let threshold = 6.0 / self.state.zoom.max(0.01);
+                let threshold = 6.0 / self.state.session.zoom.max(0.01);
                 if ruler.distance_to_line(point) <= threshold {
                     return ruler.constrain(point);
                 }
@@ -1192,7 +1204,7 @@ impl AureliaDesktopApp {
             return value;
         }
         let targets = if vertical { &self.snap_x } else { &self.snap_y };
-        let threshold = 6.0 / self.state.zoom.max(0.01);
+        let threshold = 6.0 / self.state.session.zoom.max(0.01);
         if let Some(target) = Self::nearest_snap(value, targets, threshold) {
             self.state.snap_markers.push(aurelia_ui::state::SnapMarker {
                 vertical,
@@ -1227,7 +1239,7 @@ impl AureliaDesktopApp {
             let delta = canvas - ruler.origin;
             let along = delta.dot(dir);
             let perpendicular = delta.dot(normal);
-            let zoom = self.state.zoom.max(0.01);
+            let zoom = self.state.session.zoom.max(0.01);
             let end = ruler.origin + dir * ruler.length;
             if (canvas - end).length() <= 12.0 / zoom {
                 self.guide_drag = Some(GuideDrag::RulerRotate);
@@ -1611,7 +1623,7 @@ unsafe extern "system" fn window_proc_impl(
                     2 => return 0, // Cancel
                     6 => {
                         // Yes: quick-save when a path is known, otherwise prompt for one.
-                        let saved = if app.state.document_path.is_some() {
+                        let saved = if app.state.session.document_path.is_some() {
                             app.state.quick_save()
                         } else if let Some(path) = aurelia_ui::save_project_dialog() {
                             app.state.save_project_to(&path).is_ok()
@@ -1735,7 +1747,7 @@ unsafe extern "system" fn window_proc_impl(
             let screen_pos = Vec2::new(x, y);
             if (app.is_space_down && app.is_pointer_down) || app.is_middle_panning {
                 if let Some(last) = app.last_pan_screen_pos {
-                    app.state.pan += screen_pos - last;
+                    app.state.session.pan += screen_pos - last;
                 }
                 app.last_pan_screen_pos = Some(screen_pos);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -1746,8 +1758,8 @@ unsafe extern "system" fn window_proc_impl(
             app.state.cursor_canvas_pos = canvas_pos;
 
             if let Some(drag) = app.guide_drag {
-                let doc_w = app.state.document.width as f32;
-                let doc_h = app.state.document.height as f32;
+                let doc_w = app.state.session.document.width as f32;
+                let doc_h = app.state.session.document.height as f32;
                 match drag {
                     GuideDrag::Existing(index) => {
                         if let Some(orientation) =
@@ -1912,7 +1924,7 @@ unsafe extern "system" fn window_proc_impl(
                 if tool == ToolType::Move {
                     if let (Some(id), Some(start)) = (app.moving_layer, app.move_start_canvas) {
                         let total = canvas_pos - start;
-                        if let Some(layer) = app.state.document.get_layer_mut(id) {
+                        if let Some(layer) = app.state.session.document.get_layer_mut(id) {
                             layer.offset_x = app.before_move_offset.0 + total.x.round() as i32;
                             layer.offset_y = app.before_move_offset.1 + total.y.round() as i32;
                         }
@@ -1920,7 +1932,7 @@ unsafe extern "system" fn window_proc_impl(
                         app.last_canvas_pos = Some(canvas_pos);
                     } else if let Some(prev) = app.last_pan_screen_pos {
                         let delta = screen_pos - prev;
-                        app.state.pan += delta;
+                        app.state.session.pan += delta;
                         app.last_pan_screen_pos = Some(screen_pos);
                     }
                 } else if tool == ToolType::Lasso {
@@ -1938,7 +1950,7 @@ unsafe extern "system" fn window_proc_impl(
                         if app.state.text_box_dragging {
                             if let Some((init_x, init_y, _, _)) = app.state.text_box_drag_initial_rect {
                                 if let Some(active_id) = app.state.active_text_layer_id {
-                                    if let Some(layer) = app.state.document.get_layer_mut(active_id) {
+                                    if let Some(layer) = app.state.session.document.get_layer_mut(active_id) {
                                         if let Some(cfg) = &mut layer.text {
                                             cfg.pos_x = init_x + delta.x;
                                             cfg.pos_y = init_y + delta.y;
@@ -1952,7 +1964,7 @@ unsafe extern "system" fn window_proc_impl(
                         } else if let Some(handle) = app.state.text_box_resizing_handle {
                             if let Some((init_x, init_y, init_w, init_h)) = app.state.text_box_drag_initial_rect {
                                 if let Some(active_id) = app.state.active_text_layer_id {
-                                    if let Some(layer) = app.state.document.get_layer_mut(active_id) {
+                                    if let Some(layer) = app.state.session.document.get_layer_mut(active_id) {
                                         if let Some(cfg) = &mut layer.text {
                                             match handle {
                                                 0 => {
@@ -2121,7 +2133,7 @@ unsafe extern "system" fn window_proc_impl(
                             if n == 2 {
                                 let stroke_brush = app.tilted_brush();
                                 StrokeRasterizer::paint_segment(
-                                    &mut app.state.document,
+                                    &mut app.state.session.document,
                                     app.stroke_points[0],
                                     app.stroke_points[1],
                                     &stroke_brush,
@@ -2131,7 +2143,7 @@ unsafe extern "system" fn window_proc_impl(
                             } else if n >= 3 {
                                 let stroke_brush = app.tilted_brush();
                                 StrokeRasterizer::paint_spline(
-                                    &mut app.state.document,
+                                    &mut app.state.session.document,
                                     app.stroke_points[n - 3],
                                     app.stroke_points[n - 2],
                                     app.stroke_points[n - 1],
@@ -2231,11 +2243,11 @@ unsafe extern "system" fn window_proc_impl(
             let is_alt = (GetKeyState(0x12) as i32 & 0x8000) != 0; // VK_MENU (Alt)
 
             if is_alt {
-                let flat = app.state.document.composite_layers(false);
+                let flat = app.state.session.document.composite_layers(false);
                 let cx = canvas_pos.x as i32;
                 let cy = canvas_pos.y as i32;
-                if cx >= 0 && cx < app.state.document.width as i32 && cy >= 0 && cy < app.state.document.height as i32 {
-                    let idx = ((cy * app.state.document.width as i32 + cx) * 4) as usize;
+                if cx >= 0 && cx < app.state.session.document.width as i32 && cy >= 0 && cy < app.state.session.document.height as i32 {
+                    let idx = ((cy * app.state.session.document.width as i32 + cx) * 4) as usize;
                     if idx + 3 < flat.len() {
                         let picked = aurelia_core::color::Color::from_rgba8(flat[idx], flat[idx + 1], flat[idx + 2], flat[idx + 3]);
                         app.state.brush.primary_color = picked;
@@ -2248,7 +2260,7 @@ unsafe extern "system" fn window_proc_impl(
                     let is_shift = (GetKeyState(0x10) as i32 & 0x8000) != 0;
                     let is_alt = (GetKeyState(0x12) as i32 & 0x8000) != 0;
                     let mask = StrokeRasterizer::rasterize_magic_wand(
-                        &app.state.document,
+                        &app.state.session.document,
                         canvas_pos.x as u32,
                         canvas_pos.y as u32,
                         app.state.wand_tolerance,
@@ -2259,14 +2271,14 @@ unsafe extern "system" fn window_proc_impl(
                     app.state.commit_selection(mask, mode);
                 }
             } else if tool == ToolType::Fill {
-                if let Some(layer) = app.state.document.active_layer() {
+                if let Some(layer) = app.state.session.document.active_layer() {
                     app.before_stroke_pixels = layer.storage_bytes();
                     app.active_snapshot_taken = true;
                 }
                 let sel = app.state.selection.as_ref();
                 if canvas_pos.x >= 0.0 && canvas_pos.y >= 0.0 {
                     StrokeRasterizer::flood_fill(
-                        &mut app.state.document,
+                        &mut app.state.session.document,
                         canvas_pos.x as u32,
                         canvas_pos.y as u32,
                         app.state.brush.primary_color,
@@ -2276,7 +2288,7 @@ unsafe extern "system" fn window_proc_impl(
                     app.stroke_dirty = true;
                 }
             } else if tool == ToolType::Gradient {
-                if let Some(layer) = app.state.document.active_layer() {
+                if let Some(layer) = app.state.session.document.active_layer() {
                     app.before_stroke_pixels = layer.storage_bytes();
                     app.active_snapshot_taken = true;
                 }
@@ -2287,7 +2299,7 @@ unsafe extern "system" fn window_proc_impl(
                     app.state.text_box_resizing_handle = Some(handle_idx);
                     app.state.text_drag_start = Some(canvas_pos);
                     if let Some(active_id) = app.state.active_text_layer_id {
-                        if let Some(layer) = app.state.document.get_layer(active_id) {
+                        if let Some(layer) = app.state.session.document.get_layer(active_id) {
                             if let Some(cfg) = &layer.text {
                                 let font = app.state.text_font.as_ref();
                                 let (mw, mh) = if let Some(f) = font {
@@ -2312,7 +2324,7 @@ unsafe extern "system" fn window_proc_impl(
                     app.state.select_text_layer(hit_layer_id);
                     app.state.text_box_dragging = true;
                     app.state.text_drag_start = Some(canvas_pos);
-                    if let Some(layer) = app.state.document.get_layer(hit_layer_id) {
+                    if let Some(layer) = app.state.session.document.get_layer(hit_layer_id) {
                         if let Some(cfg) = &layer.text {
                             let font = app.state.text_font.as_ref();
                             let (mw, mh) = if let Some(f) = font {
@@ -2347,11 +2359,11 @@ unsafe extern "system" fn window_proc_impl(
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             } else if tool == ToolType::Eyedropper {
-                let flat = app.state.document.composite_layers(false);
+                let flat = app.state.session.document.composite_layers(false);
                 let cx = canvas_pos.x as i32;
                 let cy = canvas_pos.y as i32;
-                if cx >= 0 && cx < app.state.document.width as i32 && cy >= 0 && cy < app.state.document.height as i32 {
-                    let idx = ((cy * app.state.document.width as i32 + cx) * 4) as usize;
+                if cx >= 0 && cx < app.state.session.document.width as i32 && cy >= 0 && cy < app.state.session.document.height as i32 {
+                    let idx = ((cy * app.state.session.document.width as i32 + cx) * 4) as usize;
                     if idx + 3 < flat.len() {
                         let picked = aurelia_core::color::Color::from_rgba8(flat[idx], flat[idx + 1], flat[idx + 2], flat[idx + 3]);
                         app.state.brush.primary_color = picked;
@@ -2362,13 +2374,13 @@ unsafe extern "system" fn window_proc_impl(
                 let pts_len = app.state.polygon_points.len();
                 if pts_len >= 2 && app.state.polygon_points[0].distance(canvas_pos) < 15.0 {
                     // Close polygon
-                    if let Some(layer) = app.state.document.active_layer() {
+                    if let Some(layer) = app.state.session.document.active_layer() {
                         app.before_stroke_pixels = layer.storage_bytes();
                         app.active_snapshot_taken = true;
                     }
                     let pts = app.state.polygon_points.clone();
                     let sel = app.state.selection.as_ref();
-                    StrokeRasterizer::rasterize_polygon(&mut app.state.document, &pts, &app.state.brush, &app.state.symmetry, sel);
+                    StrokeRasterizer::rasterize_polygon(&mut app.state.session.document, &pts, &app.state.brush, &app.state.symmetry, sel);
                     app.stroke_dirty = true;
                     app.state.polygon_points.clear();
                     app.state.set_status("Polygon committed");
@@ -2385,13 +2397,13 @@ unsafe extern "system" fn window_proc_impl(
             } else if tool == ToolType::Move {
                 let target = match app.state.move_mode {
                     aurelia_ui::state::MoveMode::SelectedLayer => {
-                        app.state.document.active_layer().map(|layer| layer.id)
+                        app.state.session.document.active_layer().map(|layer| layer.id)
                     }
                     aurelia_ui::state::MoveMode::FullMove => app.layer_at_canvas(canvas_pos),
                 };
                 if let Some(id) = target {
-                    app.state.document.active_layer_id = id;
-                    if let Some(layer) = app.state.document.get_layer(id) {
+                    app.state.session.document.active_layer_id = id;
+                    if let Some(layer) = app.state.session.document.get_layer(id) {
                         app.before_move_offset = (layer.offset_x, layer.offset_y);
                         app.moving_bounds = layer.content_bounds();
                     }
@@ -2409,7 +2421,7 @@ unsafe extern "system" fn window_proc_impl(
                 }
             } else if tool.is_shape_tool() || tool == ToolType::Marquee || tool == ToolType::Crop {
                 if tool.is_shape_tool() {
-                    if let Some(layer) = app.state.document.active_layer() {
+                    if let Some(layer) = app.state.session.document.active_layer() {
                         app.before_stroke_pixels = layer.storage_bytes();
                         app.active_snapshot_taken = true;
                     }
@@ -2424,7 +2436,7 @@ unsafe extern "system" fn window_proc_impl(
             } else if tool.is_freehand_stroke_tool() {
                 if tool.is_selection_stroke_tool() {
                     if app.state.selection.is_none() {
-                        app.state.selection = Some(SelectionMask::new(app.state.document.width, app.state.document.height));
+                        app.state.selection = Some(SelectionMask::new(app.state.session.document.width, app.state.session.document.height));
                     }
                     if let Some(mask) = &mut app.state.selection {
                         let radius = (app.state.brush.size * 0.5).max(1.0);
@@ -2442,7 +2454,7 @@ unsafe extern "system" fn window_proc_impl(
                         .mask_editing
                         .then(|| {
                             app.state
-                                .document
+                                .session.document
                                 .active_layer()
                                 .filter(|layer| layer.mask.as_ref().is_some_and(|m| m.enabled))
                                 .map(|layer| (layer.id, layer.mask.as_ref().map(|m| m.pixels.clone())))
@@ -2457,13 +2469,13 @@ unsafe extern "system" fn window_proc_impl(
                         app.state.paint_mask_dab(canvas_pos);
                         app.stroke_dirty = true;
                     } else {
-                        if let Some(layer) = app.state.document.active_layer() {
+                        if let Some(layer) = app.state.session.document.active_layer() {
                             app.before_stroke_pixels = layer.storage_bytes();
                             app.active_snapshot_taken = true;
                         }
                         let point = BrushPoint::new(canvas_pos, 1.0);
                         let sel = app.state.selection.as_ref();
-                        StrokeRasterizer::paint_dot(&mut app.state.document, point, &app.state.brush, &app.state.symmetry, sel);
+                        StrokeRasterizer::paint_dot(&mut app.state.session.document, point, &app.state.brush, &app.state.symmetry, sel);
                         app.stroke_dirty = true;
                     }
                 }
@@ -2516,7 +2528,7 @@ unsafe extern "system" fn window_proc_impl(
                 let is_alt = (GetKeyState(0x12) as i32 & 0x8000) != 0;
 
                 if pts.len() >= 3 {
-                    let new_mask = SelectionMask::from_polygon(app.state.document.width, app.state.document.height, &pts);
+                    let new_mask = SelectionMask::from_polygon(app.state.session.document.width, app.state.session.document.height, &pts);
                     let mode = app.state.effective_selection_mode(is_shift, is_alt);
                     app.state.commit_selection(new_mask, mode);
                 }
@@ -2533,19 +2545,19 @@ unsafe extern "system" fn window_proc_impl(
                 let sel = app.state.selection.as_ref();
                 match tool {
                     ToolType::Line => {
-                        StrokeRasterizer::rasterize_line(&mut app.state.document, start, canvas_pos, &app.state.brush, &app.state.symmetry, sel);
+                        StrokeRasterizer::rasterize_line(&mut app.state.session.document, start, canvas_pos, &app.state.brush, &app.state.symmetry, sel);
                         app.stroke_dirty = true;
                     }
                     ToolType::Rect => {
-                        StrokeRasterizer::rasterize_rect(&mut app.state.document, start, canvas_pos, &app.state.brush, &app.state.symmetry, sel);
+                        StrokeRasterizer::rasterize_rect(&mut app.state.session.document, start, canvas_pos, &app.state.brush, &app.state.symmetry, sel);
                         app.stroke_dirty = true;
                     }
                     ToolType::Ellipse => {
-                        StrokeRasterizer::rasterize_ellipse(&mut app.state.document, start, canvas_pos, &app.state.brush, &app.state.symmetry, sel);
+                        StrokeRasterizer::rasterize_ellipse(&mut app.state.session.document, start, canvas_pos, &app.state.brush, &app.state.symmetry, sel);
                         app.stroke_dirty = true;
                     }
                     ToolType::Gradient => {
-                        StrokeRasterizer::rasterize_gradient(&mut app.state.document, start, canvas_pos, &app.state.brush, sel);
+                        StrokeRasterizer::rasterize_gradient(&mut app.state.session.document, start, canvas_pos, &app.state.brush, sel);
                         app.stroke_dirty = true;
                         app.state.set_status("Gradient applied");
                     }
@@ -2554,7 +2566,7 @@ unsafe extern "system" fn window_proc_impl(
                         let is_alt = (GetKeyState(0x12) as i32 & 0x8000) != 0;
                         let end = app.snap_point(canvas_pos);
                         if start.distance(end) >= 3.0 {
-                            let mask = SelectionMask::from_rect(app.state.document.width, app.state.document.height, start, end);
+                            let mask = SelectionMask::from_rect(app.state.session.document.width, app.state.session.document.height, start, end);
                             let mode = app.state.effective_selection_mode(is_shift, is_alt);
                             app.state.commit_selection(mask, mode);
                         }
@@ -2572,7 +2584,7 @@ unsafe extern "system" fn window_proc_impl(
                 app.move_start_canvas = None;
                 app.state.snap_markers.clear();
                 if let Some(id) = app.moving_layer.take() {
-                    if let Some(layer) = app.state.document.get_layer(id) {
+                    if let Some(layer) = app.state.session.document.get_layer(id) {
                         let current_offset = (layer.offset_x, layer.offset_y);
                         if current_offset != app.before_move_offset {
                             let cmd = Box::new(aurelia_core::history::TranslateLayerCommand {
@@ -2580,7 +2592,7 @@ unsafe extern "system" fn window_proc_impl(
                                 before_offset: app.before_move_offset,
                                 after_offset: current_offset,
                             });
-                            app.state.history.push(cmd);
+                            app.state.session.history.push(cmd);
                         }
                     }
                 }
@@ -2616,7 +2628,7 @@ unsafe extern "system" fn window_proc_impl(
                         if n == 2 {
                             let stroke_brush = app.tilted_brush();
                             StrokeRasterizer::paint_segment(
-                                &mut app.state.document,
+                                &mut app.state.session.document,
                                 app.stroke_points[0],
                                 app.stroke_points[1],
                                 &stroke_brush,
@@ -2626,7 +2638,7 @@ unsafe extern "system" fn window_proc_impl(
                         } else if n >= 3 {
                             let stroke_brush = app.tilted_brush();
                             StrokeRasterizer::paint_spline(
-                                &mut app.state.document,
+                                &mut app.state.session.document,
                                 app.stroke_points[n - 3],
                                 app.stroke_points[n - 2],
                                 app.stroke_points[n - 1],
@@ -2646,7 +2658,7 @@ unsafe extern "system" fn window_proc_impl(
             if app.mask_snapshot_taken {
                 let layer_id = app.mask_stroke_layer.take();
                 let after = layer_id
-                    .and_then(|id| app.state.document.get_layer(id))
+                    .and_then(|id| app.state.session.document.get_layer(id))
                     .and_then(|layer| layer.mask.as_ref())
                     .map(|mask| (mask.pixels.clone(), mask.enabled));
                 if let (true, Some((after_pixels, enabled)), Some(id)) = (app.stroke_dirty, after, layer_id) {
@@ -2660,7 +2672,7 @@ unsafe extern "system" fn window_proc_impl(
                             before_enabled: enabled,
                             after_enabled: enabled,
                         });
-                        app.state.history.push(cmd);
+                        app.state.session.history.push(cmd);
                     }
                 }
                 app.before_mask_pixels.clear();
@@ -2670,11 +2682,11 @@ unsafe extern "system" fn window_proc_impl(
 
             if app.active_snapshot_taken {
                 if app.stroke_dirty {
-                    if let Some(layer) = app.state.document.active_layer() {
+                    if let Some(layer) = app.state.session.document.active_layer() {
                         let before = std::mem::take(&mut app.before_stroke_pixels);
                         let after = layer.storage_bytes();
                         let cmd = Box::new(LayerPixelsDeltaCommand::new(layer.id, app.state.brush.tool.label(), before, after));
-                        app.state.history.push(cmd);
+                        app.state.session.history.push(cmd);
                     }
                 } else {
                     app.before_stroke_pixels.clear();
@@ -2740,7 +2752,7 @@ unsafe extern "system" fn window_proc_impl(
 
             if !app.is_over_ui(screen_pos) {
                 // Zoom about the cursor: the canvas point under the pointer stays put.
-                let new_zoom = (app.state.zoom * (1.0 + delta * 0.1)).clamp(0.05, 8.0);
+                let new_zoom = (app.state.session.zoom * (1.0 + delta * 0.1)).clamp(0.05, 8.0);
                 app.state.zoom_at(new_zoom, screen_pos, app.win_w as f32, app.win_h as f32);
             }
             app.events.push(egui::Event::MouseWheel {
@@ -2927,11 +2939,11 @@ unsafe extern "system" fn window_proc_impl(
                 0x49 if is_ctrl => { // Ctrl+I (Invert Colors)
                     if app.state.require_8bit("Invert Colors") {
                         let sel = app.state.selection.clone();
-                        if let Some(layer) = app.state.document.active_layer_mut() {
+                        if let Some(layer) = app.state.session.document.active_layer_mut() {
                             let before = layer.storage_bytes();
                             aurelia_core::filter::filter_invert_layer(layer, sel.as_ref());
                             let cmd = Box::new(aurelia_core::history::LayerPixelsDeltaCommand::new(layer.id, "Invert Colors", before, layer.storage_bytes()));
-                            app.state.history.push(cmd);
+                            app.state.session.history.push(cmd);
                             app.state.set_status("Inverted Colors");
                         }
                     }
@@ -2953,7 +2965,7 @@ unsafe extern "system" fn window_proc_impl(
                     app.state.reset_view();
                 }
                 0x41 if is_ctrl => { // Ctrl+A (Select All)
-                    app.state.selection = Some(SelectionMask::select_all(app.state.document.width, app.state.document.height));
+                    app.state.selection = Some(SelectionMask::select_all(app.state.session.document.width, app.state.session.document.height));
                     app.state.set_status("Selected All");
                 }
                 0x74 if is_shift => { // Shift+F5 (Fill Selection)
@@ -3028,18 +3040,18 @@ unsafe extern "system" fn window_proc_impl(
                     } else if app.state.polygon_points.len() >= 3 {
                         let pts = app.state.polygon_points.clone();
                         let sel = app.state.selection.as_ref();
-                        StrokeRasterizer::rasterize_polygon(&mut app.state.document, &pts, &app.state.brush, &app.state.symmetry, sel);
+                        StrokeRasterizer::rasterize_polygon(&mut app.state.session.document, &pts, &app.state.brush, &app.state.symmetry, sel);
                         app.state.polygon_points.clear();
                         app.state.set_status("Polygon committed");
                     } else if let Some((min_p, max_p)) = app.state.crop_box {
                         let min_x = min_p.x.min(max_p.x).max(0.0) as u32;
                         let min_y = min_p.y.min(max_p.y).max(0.0) as u32;
-                        let max_x = min_p.x.max(max_p.x).min(app.state.document.width as f32) as u32;
-                        let max_y = min_p.y.max(max_p.y).min(app.state.document.height as f32) as u32;
+                        let max_x = min_p.x.max(max_p.x).min(app.state.session.document.width as f32) as u32;
+                        let max_y = min_p.y.max(max_p.y).min(app.state.session.document.height as f32) as u32;
                         let w = max_x.saturating_sub(min_x);
                         let h = max_y.saturating_sub(min_y);
                         if w > 10 && h > 10 {
-                            app.state.document.resize_canvas(w, h, -(min_x as i32), -(min_y as i32));
+                            app.state.session.document.resize_canvas(w, h, -(min_x as i32), -(min_y as i32));
                             app.state.crop_box = None;
                             app.state.brush.tool = ToolType::Brush;
                             app.state.set_status(format!("Cropped canvas to {} x {}", w, h));
@@ -3125,7 +3137,7 @@ unsafe extern "system" fn window_proc_impl(
                     }
                 }
 
-                let project = project_name(app.state.document_path.as_deref());
+                let project = project_name(app.state.session.document_path.as_deref());
                 app.presence.update(PresenceUpdate {
                     enabled: app.state.discord_presence,
                     show_project_name: app.state.discord_show_project_name,
@@ -3191,8 +3203,8 @@ unsafe extern "system" fn window_proc_impl(
                 if app.state.timeline.is_enabled && app.state.timeline.onion_skin_enabled && !app.state.timeline.is_playing {
                     let curr_idx = app.state.timeline.current_frame_idx;
                     let total_frames = app.state.timeline.frames.len();
-                    let w = app.state.document.width;
-                    let h = app.state.document.height;
+                    let w = app.state.session.document.width;
+                    let h = app.state.session.document.height;
                     let opacity = app.state.timeline.onion_skin_opacity;
 
                     // 1. Previous frames (red/orange tint)
@@ -3232,7 +3244,7 @@ unsafe extern "system" fn window_proc_impl(
                 app.renderer.soft_proof = app.state.soft_proof.clone();
                 app.renderer.proof_revision = app.state.document_revision;
 
-                let is_16bit_doc = app.state.document.pixel_format
+                let is_16bit_doc = app.state.session.document.pixel_format
                     == aurelia_core::layer::PixelFormat::Srgb16;
                 let tenbit_enabled = app.state.tenbit_enabled || app.tenbit_force;
                 let mut high_depth =
@@ -3243,9 +3255,9 @@ unsafe extern "system" fn window_proc_impl(
                         &mut app.tenbit_canvas,
                         app.win_w,
                         app.win_h,
-                        &app.state.document,
-                        app.state.pan,
-                        app.state.zoom,
+                        &app.state.session.document,
+                        app.state.session.pan,
+                        app.state.session.zoom,
                         center_offset,
                         viewport_clip,
                         tracing_cfg,
@@ -3267,9 +3279,9 @@ unsafe extern "system" fn window_proc_impl(
                         &mut app.buffer,
                         app.win_w,
                         app.win_h,
-                        &app.state.document,
-                        app.state.pan,
-                        app.state.zoom,
+                        &app.state.session.document,
+                        app.state.session.pan,
+                        app.state.session.zoom,
                         center_offset,
                         viewport_clip,
                         tracing_cfg,
@@ -3291,7 +3303,7 @@ unsafe extern "system" fn window_proc_impl(
                     && app.state.navigator_needs_refresh()
                 {
                     let thumb_width = app.state.navigator_target_width();
-                    if let Some(img) = app.renderer.navigator_thumbnail(&app.state.document, thumb_width as usize) {
+                    if let Some(img) = app.renderer.navigator_thumbnail(&app.state.session.document, thumb_width as usize) {
                         match &mut app.state.navigator_texture {
                             Some(tex) if tex.size() == img.size => {
                                 tex.set(img, egui::TextureOptions::LINEAR);
@@ -3311,9 +3323,9 @@ unsafe extern "system" fn window_proc_impl(
                         &mut app.buffer,
                         app.win_w,
                         app.win_h,
-                        &app.state.document,
-                        app.state.pan,
-                        app.state.zoom,
+                        &app.state.session.document,
+                        app.state.session.pan,
+                        app.state.session.zoom,
                         center_offset,
                         viewport_clip,
                         app.state.grid_size,
@@ -3328,9 +3340,9 @@ unsafe extern "system" fn window_proc_impl(
                         &mut app.buffer,
                         app.win_w,
                         app.win_h,
-                        &app.state.document,
-                        app.state.pan,
-                        app.state.zoom,
+                        &app.state.session.document,
+                        app.state.session.pan,
+                        app.state.session.zoom,
                         center_offset,
                         viewport_clip,
                         app.state.cursor_canvas_pos,
@@ -3406,9 +3418,9 @@ unsafe extern "system" fn window_proc_impl(
                         &mut app.buffer,
                         app.win_w,
                         app.win_h,
-                        &app.state.document,
-                        app.state.pan,
-                        app.state.zoom,
+                        &app.state.session.document,
+                        app.state.session.pan,
+                        app.state.session.zoom,
                         center_offset,
                         viewport_clip,
                         &app.state.perspective,
@@ -3541,12 +3553,12 @@ unsafe extern "system" fn window_proc_impl(
                                 doc.background_value = 13;
                             }
                         }
-                        app.state.document = doc;
+                        app.state.session.document = doc;
                     app.state.sync_editor_from_document();
                         app.state.mark_canvas_dirty();
-                        app.state.history.clear();
+                        app.state.session.history.clear();
                         app.state.selection = None;
-                        app.state.document_path = None;
+                        app.state.session.document_path = None;
                         app.state.mark_saved();
                         app.state.reset_view_centered(app.win_w as f32, app.win_h as f32);
                         app.state.set_status(format!(
@@ -3558,7 +3570,7 @@ unsafe extern "system" fn window_proc_impl(
                     }
                     PendingFileAction::SaveProject => {
                         // Quick-save to the known path; only prompt when the file is new.
-                        let target = app.state.document_path.clone();
+                        let target = app.state.session.document_path.clone();
                         let path = match target {
                             Some(p) => Some(p),
                             None => aurelia_ui::save_project_dialog(),
@@ -3599,15 +3611,15 @@ unsafe extern "system" fn window_proc_impl(
                         };
                         if let Some(path) = aurelia_ui::export_image_dialog(extension, label) {
                             match export_flat_image_with_quality(
-                                &app.state.document,
+                                &app.state.session.document,
                                 &path,
                                 format,
-                                !app.state.document.is_transparent,
+                                !app.state.session.document.is_transparent,
                                 Some(app.state.jpeg_quality),
                             ) {
                                 Ok(_) => {
                                     let depth = if format == ExportFormat::Png
-                                        && aurelia_io::export::png_will_be_16bit(&app.state.document)
+                                        && aurelia_io::export::png_will_be_16bit(&app.state.session.document)
                                     {
                                         "16-bit "
                                     } else {
@@ -3710,7 +3722,7 @@ unsafe extern "system" fn window_proc_impl(
                     }
                     PendingFileAction::OpenReferenceImage => {
                         if let Some(path) = aurelia_ui::open_image_dialog() {
-                            match load_reference_image(&path, app.state.document.icc_profile()) {
+                            match load_reference_image(&path, app.state.session.document.icc_profile()) {
                                 Ok((w, h, rgba, note)) => {
                                     app.state.reference_image = Some((w, h, rgba));
                                     app.state.ref_texture = None;
@@ -3823,11 +3835,11 @@ unsafe extern "system" fn window_proc_impl(
                                     .to_string();
                                 layer.set_pixels(rgba);
                             }
-                            app.state.document = doc;
+                            app.state.session.document = doc;
                             app.state.sync_editor_from_document();
                             app.state.mark_canvas_dirty();
-                            app.state.history.clear();
-                            app.state.document_path = None;
+                            app.state.session.history.clear();
+                            app.state.session.document_path = None;
                             app.state.mark_saved();
                             app.state.reset_view_centered(app.win_w as f32, app.win_h as f32);
                             app.state.set_status(format!(
@@ -3894,20 +3906,20 @@ unsafe fn confirm_discard_unsaved(hwnd: HWND, state: &mut AppState) -> bool {
 fn open_project_into(state: &mut AppState, path: &std::path::Path, win_w: usize, win_h: usize) {
     match load_project_file(path) {
         Ok(doc) => {
-            state.document = doc;
+            state.session.document = doc;
             state.sync_editor_from_document();
             state.mark_canvas_dirty();
-            state.history.clear();
+            state.session.history.clear();
             state.selection = None;
             if is_psd_path(path) {
-                state.document_path = None;
+                state.session.document_path = None;
                 state.mark_dirty();
                 state.note_recent_file(path);
                 state.save_preferences();
                 state.reset_view_centered(win_w as f32, win_h as f32);
                 state.set_status("Imported PSD (read-only) - use Save As to keep it");
             } else {
-                state.document_path = Some(path.to_path_buf());
+                state.session.document_path = Some(path.to_path_buf());
                 state.mark_saved();
                 state.note_recent_file(path);
                 state.save_preferences();
@@ -4141,12 +4153,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(doc) => {
                     let mut s = AppState::from_document(doc);
                     if is_psd_path(&initial_file) {
-                        s.document_path = None;
+                        s.session.document_path = None;
                         s.mark_dirty();
                         s.note_recent_file(&initial_file);
                         s.set_status("Imported PSD (read-only) - use Save As to keep it");
                     } else {
-                        s.document_path = Some(initial_file.clone());
+                        s.session.document_path = Some(initial_file.clone());
                         s.mark_saved();
                         s.note_recent_file(&initial_file);
                         s.set_status(format!("Loaded project: {}", initial_file.display()));

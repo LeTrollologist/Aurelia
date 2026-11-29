@@ -72,12 +72,18 @@ blocks and out-of-canvas layers. UI import is read-only and forces an unsaved do
 cannot overwrite the PSD. Real-file fixtures include three supported files and six
 expected-rejection files; the latter assert `Unsupported` and are not counted as passing imports.
 
+## In progress — multi-document tabs
+
+**Status:** Phase 0/1 done (design in `docs/multi-document.md`, `DocumentSession` with one
+session, behaviour unchanged, 454 tests green). Phase 2 adds the tab strip and lifecycle; Phase 3
+moves autosave/recovery/dialogs onto sessions; Phase 4 hardens tab limits and memory.
+
 ## Next — queued in order
 
-1. **Multi-document tabs.** A `DocumentSession` refactor; valuable, but it waits behind viewport
-   and release reliability.
-2. **Layer style extensions.** Inner shadow/glow, bevel and presets; only after a measured style
-   pass, so effects are not added to a slow renderer.
+1. **Tab UI (Phase 2).** Tab strip, activate/close/reorder, per-tab viewport and undo.
+2. **Text polish.** Caret/IME and the remaining move-vs-resize details; small, no serialization
+   impact, bundled after Phase 2.
+3. **Video export proposal.** MP4/WebM needs an encoder and licensing decision before code.
 
 ---
 

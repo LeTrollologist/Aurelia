@@ -22,6 +22,38 @@ pub struct SelectionEdit {
     pub after: Option<SelectionMask>,
 }
 
+/// One open document and everything whose lifetime is tied to it.
+///
+/// Phase 1 of the multi-document work keeps exactly one session on `AppState`, so behaviour is
+/// unchanged; the type exists so the tab work can turn the field into a `Vec` without moving
+/// document-bound state out of it again. Undo history, viewport pan/zoom, the on-disk path and
+/// the dirty bookkeeping all belong to the session, not to the application.
+pub struct DocumentSession {
+    pub document: Document,
+    pub history: HistoryStack,
+    pub pan: Vec2,
+    pub zoom: f32,
+    pub document_path: Option<PathBuf>,
+    pub saved_generation: u64,
+    pub autosave_pending: bool,
+    pub editor_dirty: bool,
+}
+
+impl DocumentSession {
+    pub fn new(document: Document) -> Self {
+        Self {
+            document,
+            history: HistoryStack::new(50),
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+            document_path: None,
+            saved_generation: 0,
+            autosave_pending: false,
+            editor_dirty: false,
+        }
+    }
+}
+
 #[cfg(test)]
 /// Serialises tests that set the process-global style-library path override.
 pub(crate) static STYLE_LIBRARY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -415,7 +447,7 @@ impl PreferencesDraft {
             autosave_interval_secs: state.autosave_interval_secs,
             undo_budget_mb: state.undo_budget_mb,
             jpeg_quality: state.jpeg_quality,
-            theme: state.document.theme,
+            theme: state.session.document.theme,
             tenbit_enabled: state.tenbit_enabled,
         }
     }
@@ -560,8 +592,8 @@ pub struct Guide {
 }
 
 pub struct AppState {
-    pub document: Document,
-    pub history: HistoryStack,
+    /// The open document and its undo/viewport/dirty state.
+    pub session: DocumentSession,
     pub brush: BrushSettings,
     pub symmetry: SymmetryConfig,
     pub selection: Option<SelectionMask>,
@@ -579,8 +611,6 @@ pub struct AppState {
     pub selection_doc_depth: usize,
     pub color_slot_is_secondary: bool,
     pub color_history: Vec<Color>,
-    pub pan: Vec2,
-    pub zoom: f32,
     pub status_message: String,
     pub cursor_canvas_pos: Vec2,
     pub show_help: bool,
@@ -702,16 +732,10 @@ pub struct AppState {
     pub pending_edit_action: Option<PendingEditAction>,
 
     // ── Document lifecycle & save safety ──
-    /// Path of the project on disk, once it has been saved or opened.
-    pub document_path: Option<PathBuf>,
-    /// `HistoryStack::generation()` captured at the last successful save.
-    pub saved_generation: u64,
     pub recent_files: Vec<PathBuf>,
     pub autosave_enabled: bool,
     pub autosave_interval_secs: u64,
     pub last_autosave: Instant,
-    /// Set when an autosave snapshot has been written and not yet cleared by a real save.
-    pub autosave_pending: bool,
     /// Retained-memory ceiling for undo history, in MiB. Persisted with the other preferences.
     pub undo_budget_mb: u32,
     // ── Preferences dialog (#37) ──
@@ -720,9 +744,6 @@ pub struct AppState {
     pub preferences_error: Option<String>,
     /// Opt-in experimental 10-bit presentation. Off by default; requires a 10-bit output.
     pub tenbit_enabled: bool,
-    /// Guide/ruler/grid changes are persisted, so they must participate in dirty tracking
-    /// even though they do not create history entries.
-    pub editor_dirty: bool,
     // ── Discord Rich Presence ──
     /// Opt-in. Off by default; nothing is sent to Discord until enabled.
     pub discord_presence: bool,
@@ -928,8 +949,7 @@ impl AppState {
         }
 
         Self {
-            document: doc,
-            history: HistoryStack::new(50),
+            session: DocumentSession::new(doc),
             brush: BrushSettings::default(),
             symmetry: SymmetryConfig::default(),
             selection: None,
@@ -941,8 +961,6 @@ impl AppState {
             selection_doc_depth: 0,
             color_slot_is_secondary: false,
             color_history,
-            pan: Vec2::ZERO,
-            zoom: 1.0,
             status_message: "Ready".to_string(),
             cursor_canvas_pos: Vec2::ZERO,
             show_help: false,
@@ -1035,19 +1053,15 @@ impl AppState {
             pending_open_path: None,
             system_fonts: Vec::new(),
             pending_edit_action: None,
-            document_path: None,
-            saved_generation: 0,
             recent_files: Vec::new(),
             autosave_enabled: true,
             autosave_interval_secs: 120,
             last_autosave: Instant::now(),
-            autosave_pending: false,
             undo_budget_mb: (HistoryStack::DEFAULT_MAX_BYTES / (1024 * 1024)) as u32,
             show_preferences_dialog: false,
             preferences_draft: PreferencesDraft::default(),
             preferences_error: None,
             tenbit_enabled: false,
-            editor_dirty: false,
             discord_presence: false,
             discord_presence_configured: false,
             discord_show_project_name: false,
@@ -1196,8 +1210,8 @@ impl AppState {
 
     pub fn select_text_layer(&mut self, id: aurelia_core::layer::LayerId) {
         self.active_text_layer_id = Some(id);
-        self.document.active_layer_id = id;
-        if let Some(layer) = self.document.get_layer(id) {
+        self.session.document.active_layer_id = id;
+        if let Some(layer) = self.session.document.get_layer(id) {
             if let Some(ref config) = layer.text {
                 self.text.content = config.content.clone();
                 self.text.font_name = config.font_family.clone();
@@ -1241,9 +1255,14 @@ impl AppState {
             pos_x: pos.x,
             pos_y: pos.y,
         };
-        let id = self.document.add_text_layer(None, config.clone(), None);
+        let id = self
+            .session
+            .document
+            .add_text_layer(None, config.clone(), None);
         if let Some(font) = &self.text_font {
-            self.document.update_text_layer_config(id, config, font);
+            self.session
+                .document
+                .update_text_layer_config(id, config, font);
         }
         self.select_text_layer(id);
         self.mark_canvas_dirty();
@@ -1261,26 +1280,31 @@ impl AppState {
             return;
         };
         let empty = self
+            .session
             .document
             .get_layer(id)
             .and_then(|layer| layer.text.as_ref())
             .map(|config| config.content.trim().is_empty())
             .unwrap_or(false);
         if empty {
-            let _ = self.document.delete_layer(id);
+            let _ = self.session.document.delete_layer(id);
         }
         self.mark_canvas_dirty();
     }
 
     pub fn sync_active_text_layer(&mut self) {
         let active_id = self.active_text_layer_id.or_else(|| {
-            self.document
-                .active_layer()
-                .and_then(|l| if l.is_text() { Some(l.id) } else { None })
+            self.session.document.active_layer().and_then(|l| {
+                if l.is_text() {
+                    Some(l.id)
+                } else {
+                    None
+                }
+            })
         });
         if let Some(id) = active_id {
             self.active_text_layer_id = Some(id);
-            if let Some(layer) = self.document.get_layer_mut(id) {
+            if let Some(layer) = self.session.document.get_layer_mut(id) {
                 if let Some(mut config) = layer.text.clone() {
                     config.content = self.text.content.clone();
                     config.font_family = self.text.font_name.clone();
@@ -1303,8 +1327,8 @@ impl AppState {
     }
 
     pub fn rasterize_active_text_layer(&mut self) -> bool {
-        let active_id = self.document.active_layer_id;
-        if self.document.rasterize_text_layer(active_id) {
+        let active_id = self.session.document.active_layer_id;
+        if self.session.document.rasterize_text_layer(active_id) {
             self.active_text_layer_id = None;
             self.mark_canvas_dirty();
             self.set_status("Rasterized text layer to standard pixel bitmap");
@@ -1317,8 +1341,8 @@ impl AppState {
     pub fn place_text_on_canvas(&mut self) -> bool {
         let pos = self.text_placement_pos.unwrap_or_else(|| {
             Vec2::new(
-                (self.document.width as f32 * 0.1).max(20.0),
-                (self.document.height as f32 * 0.1).max(20.0),
+                (self.session.document.width as f32 * 0.1).max(20.0),
+                (self.session.document.height as f32 * 0.1).max(20.0),
             )
         });
 
@@ -1356,19 +1380,25 @@ impl AppState {
     /// that only a content, size, paper or DPI/dock-size change does.
     pub fn navigator_needs_refresh(&self) -> bool {
         self.navigator_revision != self.document_revision
-            || self.navigator_size != (self.document.width, self.document.height)
-            || self.navigator_history != self.history.generation()
+            || self.navigator_size != (self.session.document.width, self.session.document.height)
+            || self.navigator_history != self.session.history.generation()
             || self.navigator_paper
-                != (self.document.background_value, self.document.is_transparent)
+                != (
+                    self.session.document.background_value,
+                    self.session.document.is_transparent,
+                )
             || self.navigator_texture_w != self.navigator_target_width()
     }
 
     /// Records that the thumbnail now reflects the current document.
     pub fn note_navigator_refreshed(&mut self) {
         self.navigator_revision = self.document_revision;
-        self.navigator_size = (self.document.width, self.document.height);
-        self.navigator_history = self.history.generation();
-        self.navigator_paper = (self.document.background_value, self.document.is_transparent);
+        self.navigator_size = (self.session.document.width, self.session.document.height);
+        self.navigator_history = self.session.history.generation();
+        self.navigator_paper = (
+            self.session.document.background_value,
+            self.session.document.is_transparent,
+        );
         self.navigator_texture_w = self.navigator_target_width();
     }
 
@@ -1391,8 +1421,8 @@ impl AppState {
         self.right_panel_w *= ratio;
         self.header_h *= ratio;
         self.footer_h *= ratio;
-        self.zoom = (self.zoom * ratio).clamp(0.05, 8.0);
-        self.pan *= ratio;
+        self.session.zoom = (self.session.zoom * ratio).clamp(0.05, 8.0);
+        self.session.pan *= ratio;
         // Force a rebuild: the old texture was rasterised for the previous DPI.
         self.navigator_texture_w = 0;
     }
@@ -1400,9 +1430,9 @@ impl AppState {
     // ── Animation Timeline Management ──
     pub fn select_animation_frame(&mut self, idx: usize) {
         if idx < self.timeline.frames.len() {
-            self.timeline.sync_from_document(&self.document);
+            self.timeline.sync_from_document(&self.session.document);
             self.timeline.current_frame_idx = idx;
-            self.timeline.sync_to_document(&mut self.document);
+            self.timeline.sync_to_document(&mut self.session.document);
             self.set_status(format!(
                 "Frame {} / {}",
                 idx + 1,
@@ -1412,11 +1442,11 @@ impl AppState {
     }
 
     pub fn add_animation_frame(&mut self) {
-        self.timeline.sync_from_document(&self.document);
+        self.timeline.sync_from_document(&self.session.document);
         let new_idx = self
             .timeline
-            .add_frame(self.document.width, self.document.height);
-        self.timeline.sync_to_document(&mut self.document);
+            .add_frame(self.session.document.width, self.session.document.height);
+        self.timeline.sync_to_document(&mut self.session.document);
         self.set_status(format!(
             "Added frame {} / {}",
             new_idx + 1,
@@ -1425,9 +1455,9 @@ impl AppState {
     }
 
     pub fn duplicate_animation_frame(&mut self) {
-        self.timeline.sync_from_document(&self.document);
+        self.timeline.sync_from_document(&self.session.document);
         let new_idx = self.timeline.duplicate_current_frame();
-        self.timeline.sync_to_document(&mut self.document);
+        self.timeline.sync_to_document(&mut self.session.document);
         self.set_status(format!(
             "Duplicated frame {} / {}",
             new_idx + 1,
@@ -1437,7 +1467,7 @@ impl AppState {
 
     pub fn delete_animation_frame(&mut self) {
         if self.timeline.delete_current_frame() {
-            self.timeline.sync_to_document(&mut self.document);
+            self.timeline.sync_to_document(&mut self.session.document);
             self.set_status(format!(
                 "Frame deleted. ({} frames left)",
                 self.timeline.frames.len()
@@ -1446,22 +1476,22 @@ impl AppState {
     }
 
     pub fn reorder_animation_frame(&mut self, from: usize, to: usize) {
-        self.timeline.sync_from_document(&self.document);
+        self.timeline.sync_from_document(&self.session.document);
         self.timeline.move_frame(from, to);
-        self.timeline.sync_to_document(&mut self.document);
+        self.timeline.sync_to_document(&mut self.session.document);
         self.set_status(format!("Reordered frame {} to {}", from + 1, to + 1));
     }
 
     pub fn step_next_frame(&mut self) {
-        self.timeline.sync_from_document(&self.document);
+        self.timeline.sync_from_document(&self.session.document);
         self.timeline.step_next_frame();
-        self.timeline.sync_to_document(&mut self.document);
+        self.timeline.sync_to_document(&mut self.session.document);
     }
 
     pub fn step_prev_frame(&mut self) {
-        self.timeline.sync_from_document(&self.document);
+        self.timeline.sync_from_document(&self.session.document);
         self.timeline.step_prev_frame();
-        self.timeline.sync_to_document(&mut self.document);
+        self.timeline.sync_to_document(&mut self.session.document);
     }
 
     pub fn toggle_animation_playback(&mut self) {
@@ -1504,18 +1534,21 @@ impl AppState {
         destination: &aurelia_core::IccProfile,
         description: &'static str,
     ) -> Result<(), String> {
-        let before_profile = self.document.icc_profile().map(<[u8]>::to_vec);
+        let before_profile = self.session.document.icc_profile().map(<[u8]>::to_vec);
         let before: Vec<(u64, Vec<u8>)> = self
+            .session
             .document
             .layers
             .iter()
             .filter(|layer| layer.is_raster() || layer.is_text())
             .map(|layer| (layer.id, layer.storage_bytes()))
             .collect();
-        self.document
+        self.session
+            .document
             .convert_to_profile(destination)
             .map_err(|error| error.to_string())?;
         let after: std::collections::HashMap<u64, Vec<u8>> = self
+            .session
             .document
             .layers
             .iter()
@@ -1534,7 +1567,7 @@ impl AppState {
                 ))
             })
             .collect();
-        let after_profile = self.document.icc_profile().map(<[u8]>::to_vec);
+        let after_profile = self.session.document.icc_profile().map(<[u8]>::to_vec);
         let command = aurelia_core::history::ProfileConversionCommand::new(
             description,
             before_profile,
@@ -1545,7 +1578,7 @@ impl AppState {
             self.set_status("Document is already in that colour space");
             return Ok(());
         }
-        self.history.push(Box::new(command));
+        self.session.history.push(Box::new(command));
         self.mark_canvas_dirty();
         self.set_status(format!("{description} (undo available)"));
         Ok(())
@@ -1557,7 +1590,8 @@ impl AppState {
         bytes: &[u8],
         path: &std::path::Path,
     ) -> Result<(), String> {
-        self.document
+        self.session
+            .document
             .set_icc_profile(bytes.to_vec())
             .map_err(|error| error.to_string())?;
         self.mark_canvas_dirty();
@@ -1852,14 +1886,14 @@ impl AppState {
     pub fn from_document(doc: Document) -> Self {
         let (w, h) = (doc.width, doc.height);
         let mut s = Self::new(w, h);
-        s.document = doc;
+        s.session.document = doc;
         s.sync_editor_from_document();
         s
     }
 
     /// Copies the UI-only guide/ruler layout into the document immediately before saving.
     pub fn sync_editor_to_document(&mut self) {
-        self.document.editor = EditorState {
+        self.session.document.editor = EditorState {
             guides: self
                 .guides
                 .iter()
@@ -1879,7 +1913,7 @@ impl AppState {
 
     /// Restores the persisted guide/ruler layout after a document load.
     pub fn sync_editor_from_document(&mut self) {
-        let editor = self.document.editor.clone();
+        let editor = self.session.document.editor.clone();
         self.guides = editor
             .guides
             .iter()
@@ -1901,8 +1935,8 @@ impl AppState {
     }
 
     pub fn reset_view(&mut self) {
-        self.pan = Vec2::ZERO;
-        self.zoom = 1.0;
+        self.session.pan = Vec2::ZERO;
+        self.session.zoom = 1.0;
         self.set_status("View reset to 100%");
     }
 
@@ -1960,7 +1994,7 @@ impl AppState {
     }
 
     pub fn viewport_center(&self, win_w: f32, win_h: f32) -> Vec2 {
-        Vec2::new(win_w * 0.5, win_h * 0.5) + self.pan + self.viewport_center_offset()
+        Vec2::new(win_w * 0.5, win_h * 0.5) + self.session.pan + self.viewport_center_offset()
     }
 
     /// The visible slice of the canvas in **normalised canvas coordinates** (0..1 per axis).
@@ -1972,9 +2006,9 @@ impl AppState {
     pub fn viewport_canvas_fraction(&self, win_w: usize, win_h: usize) -> (f32, f32, f32, f32) {
         let [x0, y0, x1, y1] = self.viewport_rect(win_w, win_h);
         let center = self.viewport_center(win_w as f32, win_h as f32);
-        let zoom = self.zoom.max(0.0001);
-        let doc_w = (self.document.width.max(1)) as f32;
-        let doc_h = (self.document.height.max(1)) as f32;
+        let zoom = self.session.zoom.max(0.0001);
+        let doc_w = (self.session.document.width.max(1)) as f32;
+        let doc_h = (self.session.document.height.max(1)) as f32;
 
         // Renderer mapping: canvas = (screen - center) / zoom + doc / 2.
         let axis = |screen: f32, center: f32, extent: f32| {
@@ -1997,17 +2031,17 @@ impl AppState {
         let [x0, y0, x1, y1] = self.viewport_rect(win_w as usize, win_h as usize);
         let available_w = (x1.saturating_sub(x0)).max(1) as f32;
         let available_h = (y1.saturating_sub(y0)).max(1) as f32;
-        let doc_w = (self.document.width.max(1)) as f32;
-        let doc_h = (self.document.height.max(1)) as f32;
+        let doc_w = (self.session.document.width.max(1)) as f32;
+        let doc_h = (self.session.document.height.max(1)) as f32;
         (available_w / doc_w)
             .min(available_h / doc_h)
             .clamp(0.05, 8.0)
     }
 
     pub fn reset_view_centered(&mut self, win_w: f32, win_h: f32) {
-        self.pan = Vec2::ZERO;
-        self.zoom = self.fit_zoom(win_w, win_h);
-        self.set_status(format!("Fit to screen ({:.0}%)", self.zoom * 100.0));
+        self.session.pan = Vec2::ZERO;
+        self.session.zoom = self.fit_zoom(win_w, win_h);
+        self.set_status(format!("Fit to screen ({:.0}%)", self.session.zoom * 100.0));
     }
 
     /// Centres the view on a canvas point.
@@ -2015,8 +2049,11 @@ impl AppState {
     /// `viewport_center()` already carries the panel offset, so shifting `pan` by the target's
     /// distance from the document centre puts that point at the viewport's midpoint.
     pub fn pan_to_canvas_center(&mut self, target_canvas_pos: Vec2) {
-        let canvas_size = Vec2::new(self.document.width as f32, self.document.height as f32);
-        self.pan = -(target_canvas_pos - canvas_size * 0.5) * self.zoom;
+        let canvas_size = Vec2::new(
+            self.session.document.width as f32,
+            self.session.document.height as f32,
+        );
+        self.session.pan = -(target_canvas_pos - canvas_size * 0.5) * self.session.zoom;
     }
 
     /// Pans by a screen-space delta, in physical pixels.
@@ -2024,7 +2061,7 @@ impl AppState {
     /// Used by the navigator's drag: dragging the viewport box right moves the view right,
     /// which moves the document left on screen.
     pub fn pan_by_screen_delta(&mut self, delta: Vec2) {
-        self.pan -= delta;
+        self.session.pan -= delta;
     }
 
     /// Changes zoom while keeping the canvas point under `anchor` (physical pixels) fixed.
@@ -2035,15 +2072,15 @@ impl AppState {
         let new_zoom = new_zoom.clamp(0.05, 8.0);
         let offset = self.viewport_center_offset();
         let origin = Vec2::new(win_w * 0.5, win_h * 0.5) + offset;
-        let center = origin + self.pan;
-        let ratio = new_zoom / self.zoom.max(0.0001);
+        let center = origin + self.session.pan;
+        let ratio = new_zoom / self.session.zoom.max(0.0001);
         let center_after = anchor - (anchor - center) * ratio;
-        self.pan = center_after - origin;
-        self.zoom = new_zoom;
+        self.session.pan = center_after - origin;
+        self.session.zoom = new_zoom;
     }
 
     pub fn theme_accent_color(&self) -> Color {
-        self.document.theme.accent_color()
+        self.session.document.theme.accent_color()
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -2098,7 +2135,8 @@ impl AppState {
 
     /// True when the active layer has a mask that freehand strokes can edit.
     pub fn active_mask_available(&self) -> bool {
-        self.document
+        self.session
+            .document
             .active_layer()
             .and_then(|layer| layer.mask.as_ref())
             .is_some()
@@ -2144,11 +2182,12 @@ impl AppState {
         let hardness = self.brush.hardness;
         let opacity = self.brush.opacity;
         let Self {
-            document,
+            session,
             selection,
             mask_overlay_dirty,
             ..
         } = self;
+        let document = &mut session.document;
         let Some(mask) = document
             .active_layer_mut()
             .and_then(|layer| layer.mask.as_mut())
@@ -2188,15 +2227,18 @@ impl AppState {
     pub fn screen_to_canvas(&self, screen_pos: Vec2, win_w: f32, win_h: f32) -> Vec2 {
         let center = self.viewport_center(win_w, win_h);
         let offset = screen_pos - center;
-        let canvas_size = Vec2::new(self.document.width as f32, self.document.height as f32);
-        (offset / self.zoom) + (canvas_size * 0.5)
+        let canvas_size = Vec2::new(
+            self.session.document.width as f32,
+            self.session.document.height as f32,
+        );
+        (offset / self.session.zoom) + (canvas_size * 0.5)
     }
 
     /// Adds a guide at the canvas centre. Used by the panel buttons and by a click in a ruler.
     pub fn add_guide(&mut self, orientation: GuideOrientation) {
         let position = match orientation {
-            GuideOrientation::Horizontal => self.document.height as f32 * 0.5,
-            GuideOrientation::Vertical => self.document.width as f32 * 0.5,
+            GuideOrientation::Horizontal => self.session.document.height as f32 * 0.5,
+            GuideOrientation::Vertical => self.session.document.width as f32 * 0.5,
         };
         self.guides.push(Guide {
             orientation,
@@ -2211,10 +2253,15 @@ impl AppState {
     }
 
     pub fn add_straight_ruler(&mut self) {
-        let length = self.document.width.min(self.document.height) as f32 * 0.65;
+        let length = self
+            .session
+            .document
+            .width
+            .min(self.session.document.height) as f32
+            * 0.65;
         let origin = Vec2::new(
-            (self.document.width as f32 - length) * 0.5,
-            self.document.height as f32 * 0.5,
+            (self.session.document.width as f32 - length) * 0.5,
+            self.session.document.height as f32 * 0.5,
         );
         self.straight_ruler = Some(StraightRuler {
             origin,
@@ -2254,8 +2301,11 @@ impl AppState {
 
     pub fn canvas_to_screen(&self, canvas_pos: Vec2, win_w: f32, win_h: f32) -> Vec2 {
         let center = self.viewport_center(win_w, win_h);
-        let canvas_size = Vec2::new(self.document.width as f32, self.document.height as f32);
-        let offset = (canvas_pos - canvas_size * 0.5) * self.zoom;
+        let canvas_size = Vec2::new(
+            self.session.document.width as f32,
+            self.session.document.height as f32,
+        );
+        let offset = (canvas_pos - canvas_size * 0.5) * self.session.zoom;
         center + offset
     }
 
@@ -2268,14 +2318,14 @@ impl AppState {
 
     pub fn fit_tracing_to_canvas(&mut self) {
         if let Some((rw, rh, _)) = self.reference_image {
-            let scale_x = self.document.width as f32 / rw as f32;
-            let scale_y = self.document.height as f32 / rh as f32;
+            let scale_x = self.session.document.width as f32 / rw as f32;
+            let scale_y = self.session.document.height as f32 / rh as f32;
             self.tracing_scale = scale_x.min(scale_y);
             let scaled_w = rw as f32 * self.tracing_scale;
             let scaled_h = rh as f32 * self.tracing_scale;
             self.tracing_pos = Vec2::new(
-                (self.document.width as f32 - scaled_w) * 0.5,
-                (self.document.height as f32 - scaled_h) * 0.5,
+                (self.session.document.width as f32 - scaled_w) * 0.5,
+                (self.session.document.height as f32 - scaled_h) * 0.5,
             );
             self.set_status("Tracing reference fit to canvas");
         }
@@ -2286,8 +2336,8 @@ impl AppState {
             let scaled_w = rw as f32 * self.tracing_scale;
             let scaled_h = rh as f32 * self.tracing_scale;
             self.tracing_pos = Vec2::new(
-                (self.document.width as f32 - scaled_w) * 0.5,
-                (self.document.height as f32 - scaled_h) * 0.5,
+                (self.session.document.width as f32 - scaled_w) * 0.5,
+                (self.session.document.height as f32 - scaled_h) * 0.5,
             );
             self.set_status("Tracing reference centered");
         }
@@ -2295,10 +2345,11 @@ impl AppState {
 
     /// The active layer's storage format, or the document's when nothing is active.
     pub fn active_layer_format(&self) -> PixelFormat {
-        self.document
+        self.session
+            .document
             .active_layer()
             .map(|layer| layer.format())
-            .unwrap_or(self.document.pixel_format)
+            .unwrap_or(self.session.document.pixel_format)
     }
 
     /// True when the active layer can be written through an 8-bit-only operation.
@@ -2318,7 +2369,7 @@ impl AppState {
 
     /// A short label for the document's storage format, for the footer and the layer panel.
     pub fn document_format_label(&self) -> &'static str {
-        match self.document.pixel_format {
+        match self.session.document.pixel_format {
             PixelFormat::Srgb8 => "RGBA8",
             PixelFormat::Srgb16 => "RGBA16",
         }
@@ -2326,7 +2377,7 @@ impl AppState {
 
     /// Backs up the active layer's pixels before opening a filter dialog
     pub fn begin_filter_modal(&mut self, modal: ActiveFilterModal) {
-        if let Some(layer) = self.document.active_layer() {
+        if let Some(layer) = self.session.document.active_layer() {
             self.filter_original_pixels = Some(layer.storage_bytes());
             self.active_filter_modal = modal;
             self.filter_preview_active = true;
@@ -2336,7 +2387,7 @@ impl AppState {
     /// Cancels filter modal and restores original layer pixels
     pub fn cancel_filter_modal(&mut self) {
         if let Some(orig) = self.filter_original_pixels.take() {
-            if let Some(layer) = self.document.active_layer_mut() {
+            if let Some(layer) = self.session.document.active_layer_mut() {
                 layer.write_storage_bytes(0, &orig);
             }
         }
@@ -2346,7 +2397,7 @@ impl AppState {
     /// Commits the filter modal changes and registers to undo history
     pub fn apply_filter_modal(&mut self, filter_name: &'static str) {
         if let Some(before) = self.filter_original_pixels.take() {
-            if let Some(layer) = self.document.active_layer() {
+            if let Some(layer) = self.session.document.active_layer() {
                 let after = layer.storage_bytes();
                 if before != after {
                     let cmd = Box::new(aurelia_core::history::LayerPixelsDeltaCommand::new(
@@ -2355,7 +2406,7 @@ impl AppState {
                         before,
                         after,
                     ));
-                    self.history.push(cmd);
+                    self.session.history.push(cmd);
                     self.set_status(format!("Applied {}", filter_name));
                 }
             }
@@ -2365,9 +2416,9 @@ impl AppState {
 
     /// Starts a Free Transform session on the active layer (or active selection mask)
     pub fn begin_transform_session(&mut self) {
-        if let Some(layer) = self.document.active_layer() {
-            let doc_w = self.document.width;
-            let doc_h = self.document.height;
+        if let Some(layer) = self.session.document.active_layer() {
+            let doc_w = self.session.document.width;
+            let doc_h = self.session.document.height;
 
             // Determine content bounding box
             let mut min_x = doc_w;
@@ -2471,7 +2522,7 @@ impl AppState {
             };
 
             // Clear extracted pixels from active layer so transformed patch replaces them cleanly during preview
-            if let Some(layer_mut) = self.document.active_layer_mut() {
+            if let Some(layer_mut) = self.session.document.active_layer_mut() {
                 TransformPatch::clear_region(layer_mut, min_x, min_y, patch_w, patch_h, &keep);
             }
 
@@ -2502,7 +2553,7 @@ impl AppState {
         let sel_opt = self.selection.as_ref();
         let keep = |x: u32, y: u32| sel_opt.is_none_or(|s| s.is_selected(x, y));
 
-        if let Some(layer) = self.document.active_layer_mut() {
+        if let Some(layer) = self.session.document.active_layer_mut() {
             // Restore the exact pre-session storage, then clear the source region and draw one
             // transformed patch over it. Restoring first is what makes repeated previews
             // idempotent rather than compositing each preview over the previous one.
@@ -2614,7 +2665,7 @@ impl AppState {
             return;
         }
         self.update_transform_preview();
-        if let Some(layer) = self.document.active_layer() {
+        if let Some(layer) = self.session.document.active_layer() {
             let before = self.transform_session.original_layer_pixels.clone();
             let after = layer.storage_bytes();
             if before != after {
@@ -2627,7 +2678,7 @@ impl AppState {
                 let cmd = Box::new(aurelia_core::history::LayerPixelsDeltaCommand::new(
                     layer.id, mode_name, before, after,
                 ));
-                self.history.push(cmd);
+                self.session.history.push(cmd);
                 self.set_status(format!("Committed {}", mode_name));
             }
         }
@@ -2641,7 +2692,7 @@ impl AppState {
         if !self.transform_session.is_active {
             return;
         }
-        if let Some(layer) = self.document.active_layer_mut() {
+        if let Some(layer) = self.session.document.active_layer_mut() {
             // Storage bytes, not an 8-bit reconstruction: this restores a 16-bit layer exactly
             // and never changes its format or allocation.
             let original = &self.transform_session.original_layer_pixels;
@@ -2745,7 +2796,7 @@ impl AppState {
         self.selection_redo.clear();
         self.selection_redo_pending = false;
         self.selection_pending = true;
-        self.selection_doc_depth = self.history.len();
+        self.selection_doc_depth = self.session.history.len();
     }
 
     /// Ctrl+Z target when the newest action was a selection edit.
@@ -2776,11 +2827,11 @@ impl AppState {
     pub fn undo_action(&mut self) -> Option<&'static str> {
         if self.selection_pending
             && !self.selection_undo.is_empty()
-            && self.history.len() == self.selection_doc_depth
+            && self.session.history.len() == self.selection_doc_depth
         {
             return self.undo_selection_edit();
         }
-        let action = self.history.undo(&mut self.document);
+        let action = self.session.history.undo(&mut self.session.document);
         if action.is_some() {
             self.mark_canvas_dirty();
         }
@@ -2790,11 +2841,11 @@ impl AppState {
     pub fn redo_action(&mut self) -> Option<&'static str> {
         if self.selection_redo_pending
             && !self.selection_redo.is_empty()
-            && self.history.len() == self.selection_doc_depth
+            && self.session.history.len() == self.selection_doc_depth
         {
             return self.redo_selection_edit();
         }
-        let action = self.history.redo(&mut self.document);
+        let action = self.session.history.redo(&mut self.session.document);
         if action.is_some() {
             self.mark_canvas_dirty();
         }
@@ -2806,8 +2857,8 @@ impl AppState {
     /// Copies the active layer through the selection (or whole layer) into the internal
     /// clipboard. Returns false when there is no raster/text layer to copy.
     pub fn copy_active_layer(&mut self) -> bool {
-        let (width, height) = (self.document.width, self.document.height);
-        let Some(layer) = self.document.active_layer() else {
+        let (width, height) = (self.session.document.width, self.session.document.height);
+        let Some(layer) = self.session.document.active_layer() else {
             self.set_status("Nothing to copy: no active pixel layer");
             return false;
         };
@@ -2837,7 +2888,7 @@ impl AppState {
         if !self.copy_active_layer() {
             return false;
         }
-        let Some(layer) = self.document.active_layer_mut() else {
+        let Some(layer) = self.session.document.active_layer_mut() else {
             return false;
         };
         let before = layer.storage_bytes();
@@ -2869,7 +2920,7 @@ impl AppState {
         let after = layer.storage_bytes();
         if before != after {
             let id = layer.id;
-            self.history.push(Box::new(
+            self.session.history.push(Box::new(
                 aurelia_core::history::LayerPixelsDeltaCommand::new(id, "Cut", before, after),
             ));
             self.set_status("Cut selection");
@@ -2883,9 +2934,11 @@ impl AppState {
     /// Copy Merged must not be the one clipboard path that silently quantises to the 8-bit
     /// lattice when the internal clipboard is capable of keeping it.
     pub fn copy_merged(&mut self) {
-        let (width, height) = (self.document.width, self.document.height);
-        let sixteen_bit = self.document.pixel_format == aurelia_core::layer::PixelFormat::Srgb16
+        let (width, height) = (self.session.document.width, self.session.document.height);
+        let sixteen_bit = self.session.document.pixel_format
+            == aurelia_core::layer::PixelFormat::Srgb16
             || self
+                .session
                 .document
                 .layers
                 .iter()
@@ -2909,7 +2962,7 @@ impl AppState {
         let region_h = y1 - y0;
 
         if sixteen_bit {
-            let mut merged = self.document.composite_layers_srgb16(true);
+            let mut merged = self.session.document.composite_layers_srgb16(true);
             if let Some(selection) = &self.selection {
                 for y in 0..height {
                     for x in 0..width {
@@ -2935,7 +2988,7 @@ impl AppState {
             };
             self.clipboard = Some(image);
         } else {
-            let mut rgba = self.document.composite_layers(true);
+            let mut rgba = self.session.document.composite_layers(true);
             if let Some(selection) = &self.selection {
                 for y in 0..height {
                     for x in 0..width {
@@ -2969,8 +3022,8 @@ impl AppState {
 
     /// Pastes an image read from another application's clipboard, centred on the canvas.
     pub fn paste_external_image(&mut self, width: u32, height: u32, rgba: &[u8]) -> bool {
-        let origin_x = ((self.document.width as i32 - width as i32) / 2).max(0);
-        let origin_y = ((self.document.height as i32 - height as i32) / 2).max(0);
+        let origin_x = ((self.session.document.width as i32 - width as i32) / 2).max(0);
+        let origin_y = ((self.session.document.height as i32 - height as i32) / 2).max(0);
         let Some(image) = ClipboardImage::from_rgba8(width, height, origin_x, origin_y, rgba)
         else {
             self.set_status("Clipboard image is empty or malformed");
@@ -2980,16 +3033,17 @@ impl AppState {
     }
 
     fn paste_image(&mut self, image: ClipboardImage) -> bool {
-        let (width, height) = (self.document.width, self.document.height);
-        let name = format!("Pasted Layer {}", self.document.layers.len() + 1);
-        let id = self.document.add_layer(Some(name.clone()));
+        let (width, height) = (self.session.document.width, self.session.document.height);
+        let name = format!("Pasted Layer {}", self.session.document.layers.len() + 1);
+        let id = self.session.document.add_layer(Some(name.clone()));
         let pasted = image.to_layer(id, name, width, height);
-        if let Some(layer) = self.document.get_layer_mut(id) {
+        if let Some(layer) = self.session.document.get_layer_mut(id) {
             *layer = pasted;
         }
-        let insert_index = self.document.layers.len().saturating_sub(1);
-        if let Some(layer) = self.document.get_layer(id).cloned() {
-            self.history
+        let insert_index = self.session.document.layers.len().saturating_sub(1);
+        if let Some(layer) = self.session.document.get_layer(id).cloned() {
+            self.session
+                .history
                 .push(Box::new(aurelia_core::history::AddLayerCommand {
                     layer,
                     insert_index,
@@ -3020,6 +3074,7 @@ impl AppState {
             self.finish_layer_style_edit();
         }
         if let Some(before) = self
+            .session
             .document
             .get_layer(layer_id)
             .map(|layer| layer.styles.clone())
@@ -3049,6 +3104,7 @@ impl AppState {
             return;
         };
         let Some(after) = self
+            .session
             .document
             .get_layer(session.layer_id)
             .map(|layer| layer.styles.clone())
@@ -3056,7 +3112,8 @@ impl AppState {
             return;
         };
         if after != session.before {
-            self.history
+            self.session
+                .history
                 .push(Box::new(aurelia_core::history::LayerStyleCommand {
                     layer_id: session.layer_id,
                     before: session.before,
@@ -3068,7 +3125,7 @@ impl AppState {
     pub fn fill_selection_active_layer(&mut self) {
         if let Some(mask) = &self.selection {
             let color = self.brush.primary_color.to_rgba8();
-            if let Some(layer) = self.document.active_layer_mut() {
+            if let Some(layer) = self.session.document.active_layer_mut() {
                 let before = layer.storage_bytes();
                 mask.fill_selection_on_layer(layer, color);
                 let after = layer.storage_bytes();
@@ -3079,7 +3136,7 @@ impl AppState {
                         before,
                         after,
                     ));
-                    self.history.push(cmd);
+                    self.session.history.push(cmd);
                     self.set_status("Filled selection with primary color");
                 }
             }
@@ -3089,7 +3146,7 @@ impl AppState {
     pub fn clear_selection_active_layer(&mut self) {
         if let Some(mask) = &self.selection {
             let color = [0, 0, 0, 0];
-            if let Some(layer) = self.document.active_layer_mut() {
+            if let Some(layer) = self.session.document.active_layer_mut() {
                 let before = layer.storage_bytes();
                 mask.fill_selection_on_layer(layer, color);
                 let after = layer.storage_bytes();
@@ -3100,7 +3157,7 @@ impl AppState {
                         before,
                         after,
                     ));
-                    self.history.push(cmd);
+                    self.session.history.push(cmd);
                     self.set_status("Cleared selected pixels");
                 }
             }
@@ -3115,7 +3172,7 @@ impl AppState {
                 2 => StrokePosition::Outside,
                 _ => StrokePosition::Center,
             };
-            if let Some(layer) = self.document.active_layer_mut() {
+            if let Some(layer) = self.session.document.active_layer_mut() {
                 let before = layer.storage_bytes();
                 mask.stroke_selection_on_layer(layer, color, width, pos);
                 let after = layer.storage_bytes();
@@ -3126,7 +3183,7 @@ impl AppState {
                         before,
                         after,
                     ));
-                    self.history.push(cmd);
+                    self.session.history.push(cmd);
                     self.set_status(format!("Stroked selection ({}px)", width));
                 }
             }
@@ -3283,24 +3340,26 @@ impl AppState {
     /// Derived from the history generation counter, so it covers strokes,
     /// filters, layer operations and undo/redo without touching every call site.
     pub fn is_dirty(&self) -> bool {
-        self.history.generation() != self.saved_generation || self.editor_dirty
+        self.session.history.generation() != self.session.saved_generation
+            || self.session.editor_dirty
     }
 
     /// Marks guide/ruler/grid changes as unsaved without touching pixel history.
     pub fn mark_editor_dirty(&mut self) {
-        self.editor_dirty = true;
+        self.session.editor_dirty = true;
     }
 
     /// Records the current history generation as "written to disk".
     pub fn mark_saved(&mut self) {
-        self.saved_generation = self.history.generation();
-        self.editor_dirty = false;
-        self.autosave_pending = false;
+        self.session.saved_generation = self.session.history.generation();
+        self.session.editor_dirty = false;
+        self.session.autosave_pending = false;
     }
 
     /// File name (or `Untitled.aur`) with a trailing `*` when there are unsaved edits.
     pub fn document_title(&self) -> String {
         let name = self
+            .session
             .document_path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -3331,8 +3390,8 @@ impl AppState {
         // untitled document's snapshot is also cleaned up after "Save As".
         let previous_autosave = self.autosave_path();
         self.sync_editor_to_document();
-        aurelia_io::save_project_file(&self.document, path).map_err(|e| e.to_string())?;
-        self.document_path = Some(path.to_path_buf());
+        aurelia_io::save_project_file(&self.session.document, path).map_err(|e| e.to_string())?;
+        self.session.document_path = Some(path.to_path_buf());
         self.mark_saved();
         let _ = std::fs::remove_file(&previous_autosave);
         self.note_recent_file(path);
@@ -3344,13 +3403,13 @@ impl AppState {
 
     /// Forces the dirty state (used when restoring a crash-recovery snapshot).
     pub fn mark_dirty(&mut self) {
-        self.saved_generation = u64::MAX;
-        self.editor_dirty = true;
+        self.session.saved_generation = u64::MAX;
+        self.session.editor_dirty = true;
     }
 
     /// Saves to the already-known path without prompting. False when there is no path yet.
     pub fn quick_save(&mut self) -> bool {
-        match self.document_path.clone() {
+        match self.session.document_path.clone() {
             Some(path) => self.save_project_to(&path).is_ok(),
             None => false,
         }
@@ -3371,7 +3430,7 @@ impl AppState {
     /// is FNV-1a over the lowercased full path, which is stable across runs and case-insensitive
     /// on Windows.
     pub fn autosave_path(&self) -> PathBuf {
-        let tag = match &self.document_path {
+        let tag = match &self.session.document_path {
             Some(path) => autosave_tag(path),
             None => autosave_tag(Path::new("untitled")),
         };
@@ -3379,7 +3438,8 @@ impl AppState {
     }
 
     fn autosave_stem(&self) -> String {
-        self.document_path
+        self.session
+            .document_path
             .as_ref()
             .and_then(|path| path.file_stem())
             .map(|stem| stem.to_string_lossy().to_lowercase())
@@ -3410,8 +3470,8 @@ impl AppState {
             }
         }
         self.sync_editor_to_document();
-        if aurelia_io::save_project_file(&self.document, &path).is_ok() {
-            self.autosave_pending = true;
+        if aurelia_io::save_project_file(&self.session.document, &path).is_ok() {
+            self.session.autosave_pending = true;
             self.set_status(format!("Auto-saved recovery snapshot: {}", path.display()));
             true
         } else {
@@ -3429,7 +3489,7 @@ impl AppState {
             let legacy = parent.join(format!("{}-autosave.aur", self.autosave_stem()));
             let _ = std::fs::remove_file(legacy);
         }
-        self.autosave_pending = false;
+        self.session.autosave_pending = false;
     }
     // ─────────────────────────────────────────────────────────────────────
     // Preferences (theme / JPEG quality / autosave / recent files)
@@ -3464,10 +3524,11 @@ impl AppState {
         self.autosave_enabled = draft.autosave_enabled;
         self.autosave_interval_secs = draft.autosave_interval_secs;
         self.undo_budget_mb = draft.undo_budget_mb;
-        self.history
+        self.session
+            .history
             .set_max_bytes(draft.undo_budget_mb as usize * 1024 * 1024);
         self.jpeg_quality = draft.jpeg_quality;
-        self.document.theme = draft.theme;
+        self.session.document.theme = draft.theme;
         self.tenbit_enabled = draft.tenbit_enabled;
     }
 
@@ -3498,7 +3559,7 @@ impl AppState {
             let value = value.trim();
             match key.trim() {
                 "theme" => {
-                    self.document.theme = match value {
+                    self.session.document.theme = match value {
                         "1" => aurelia_core::color::ThemeMode::Dusk,
                         "2" => aurelia_core::color::ThemeMode::Ember,
                         _ => aurelia_core::color::ThemeMode::Dawn,
@@ -3525,7 +3586,8 @@ impl AppState {
                     if let Ok(mb) = value.parse::<u32>() {
                         let (min, max) = UNDO_BUDGET_MB_RANGE;
                         self.undo_budget_mb = mb.clamp(min, max);
-                        self.history
+                        self.session
+                            .history
                             .set_max_bytes(self.undo_budget_mb as usize * 1024 * 1024);
                     }
                 }
@@ -3542,7 +3604,7 @@ impl AppState {
     /// The full preferences file body. Pure, so tests can round-trip it without touching the
     /// user's real preferences.
     pub fn preferences_text(&self) -> String {
-        let theme = match self.document.theme {
+        let theme = match self.session.document.theme {
             aurelia_core::color::ThemeMode::Dusk => 1,
             aurelia_core::color::ThemeMode::Ember => 2,
             _ => 0,
@@ -3622,8 +3684,11 @@ mod viewport_geometry {
     /// The renderer's inverse mapping, for asserting what is under a screen point.
     fn canvas_under(state: &AppState, screen: glam::Vec2, win_w: f32, win_h: f32) -> glam::Vec2 {
         let center = state.viewport_center(win_w, win_h);
-        let doc = glam::Vec2::new(state.document.width as f32, state.document.height as f32);
-        (screen - center) / state.zoom + doc * 0.5
+        let doc = glam::Vec2::new(
+            state.session.document.width as f32,
+            state.session.document.height as f32,
+        );
+        (screen - center) / state.session.zoom + doc * 0.5
     }
 
     /// The framing box must be derived from the same geometry `render_canvas` clips with.
@@ -3632,8 +3697,8 @@ mod viewport_geometry {
         let mut state = full_window(100, 100);
 
         // 2x zoom in a window twice the document: exactly the whole canvas is visible.
-        state.zoom = 2.0;
-        state.pan = glam::Vec2::ZERO;
+        state.session.zoom = 2.0;
+        state.session.pan = glam::Vec2::ZERO;
         let (x0, y0, x1, y1) = state.viewport_canvas_fraction(200, 200);
         assert!(
             (x0 - 0.0).abs() < 1e-4 && (y0 - 0.0).abs() < 1e-4,
@@ -3646,7 +3711,7 @@ mod viewport_geometry {
 
         // 1x zoom: the window shows twice the canvas, centred, so it extends half a canvas
         // beyond each edge. The function reports this unclamped; the caller clamps to draw.
-        state.zoom = 1.0;
+        state.session.zoom = 1.0;
         let (x0, y0, x1, y1) = state.viewport_canvas_fraction(200, 200);
         assert!((x0 + 0.5).abs() < 1e-4, "left {x0}");
         assert!((y0 + 0.5).abs() < 1e-4, "top {y0}");
@@ -3654,7 +3719,7 @@ mod viewport_geometry {
         assert!((y1 - 1.5).abs() < 1e-4, "bottom {y1}");
 
         // Panning right moves the visible slice right.
-        state.pan = glam::Vec2::new(10.0, 0.0);
+        state.session.pan = glam::Vec2::new(10.0, 0.0);
         let (x0, _, x1, _) = state.viewport_canvas_fraction(200, 200);
         assert!((x1 - x0 - 2.0).abs() < 1e-4, "the box keeps its width");
         assert!(x0 < -0.5, "panning right must move the box left: {x0}");
@@ -3671,14 +3736,14 @@ mod viewport_geometry {
         state.right_panel_w = 300.0;
         state.header_h = 40.0;
         state.footer_h = 30.0;
-        state.zoom = 1.7;
-        state.pan = glam::Vec2::new(13.0, -7.0);
+        state.session.zoom = 1.7;
+        state.session.pan = glam::Vec2::new(13.0, -7.0);
 
         let (win_w, win_h) = (1200.0_f32, 800.0_f32);
         let [vx0, vy0, vx1, vy1] = state.viewport_rect(win_w as usize, win_h as usize);
         let (fx0, fy0, fx1, fy1) = state.viewport_canvas_fraction(win_w as usize, win_h as usize);
-        let doc_w = state.document.width as f32;
-        let doc_h = state.document.height as f32;
+        let doc_w = state.session.document.width as f32;
+        let doc_h = state.session.document.height as f32;
 
         let p0 = state.canvas_to_screen(glam::Vec2::new(fx0 * doc_w, fy0 * doc_h), win_w, win_h);
         let p1 = state.canvas_to_screen(glam::Vec2::new(fx1 * doc_w, fy1 * doc_h), win_w, win_h);
@@ -3710,8 +3775,8 @@ mod viewport_geometry {
     #[test]
     fn canvas_to_ui_and_screen_agree_at_non_integer_dpi() {
         let mut state = AppState::new(320, 200);
-        state.zoom = 1.3;
-        state.pan = glam::Vec2::new(-9.0, 14.0);
+        state.session.zoom = 1.3;
+        state.session.pan = glam::Vec2::new(-9.0, 14.0);
         state.show_ui_panels = true;
         state.left_panel_w = 91.0;
         state.right_panel_w = 117.0;
@@ -3771,7 +3836,7 @@ mod viewport_geometry {
         state.add_straight_ruler();
 
         state.sync_editor_to_document();
-        let restored = AppState::from_document(state.document.clone());
+        let restored = AppState::from_document(state.session.document.clone());
 
         assert_eq!(restored.guides, state.guides);
         assert_eq!(restored.grid_origin, state.grid_origin);
@@ -3833,24 +3898,24 @@ mod viewport_geometry {
         assert!((state.fit_zoom(400.0, 300.0) - expected).abs() < 1e-5);
 
         // And reset_view_centered applies it and re-centres.
-        state.pan = glam::Vec2::new(123.0, 45.0);
+        state.session.pan = glam::Vec2::new(123.0, 45.0);
         state.reset_view_centered(400.0, 300.0);
-        assert!(state.pan == glam::Vec2::ZERO, "fit must re-centre");
-        assert!((state.zoom - expected).abs() < 1e-5);
+        assert!(state.session.pan == glam::Vec2::ZERO, "fit must re-centre");
+        assert!((state.session.zoom - expected).abs() < 1e-5);
     }
 
     /// A wheel zoom must keep the canvas point under the cursor where it is.
     #[test]
     fn zoom_at_keeps_the_anchor_pixel_fixed() {
         let mut state = full_window(400, 300);
-        state.zoom = 1.0;
-        state.pan = glam::Vec2::new(17.0, -9.0);
+        state.session.zoom = 1.0;
+        state.session.pan = glam::Vec2::new(17.0, -9.0);
         let anchor = glam::Vec2::new(137.0, 88.0);
         let before = canvas_under(&state, anchor, 800.0, 600.0);
 
         state.zoom_at(2.5, anchor, 800.0, 600.0);
 
-        assert!((state.zoom - 2.5).abs() < 1e-6);
+        assert!((state.session.zoom - 2.5).abs() < 1e-6);
         let after = canvas_under(&state, anchor, 800.0, 600.0);
         assert!(
             (after - before).length() < 1e-3,
@@ -3862,7 +3927,7 @@ mod viewport_geometry {
     #[test]
     fn drag_carries_the_viewport_box() {
         let mut state = full_window(100, 100);
-        state.zoom = 2.0;
+        state.session.zoom = 2.0;
         let before = state.viewport_canvas_fraction(200, 200);
 
         state.pan_by_screen_delta(glam::Vec2::new(20.0, 0.0));
@@ -3878,7 +3943,7 @@ mod viewport_geometry {
         );
         assert!((after.2 - before.2 - 0.1).abs() < 1e-4);
         assert!(
-            (state.pan.x + 20.0).abs() < 1e-4,
+            (state.session.pan.x + 20.0).abs() < 1e-4,
             "pan must move opposite the drag"
         );
     }
@@ -3899,8 +3964,8 @@ mod viewport_geometry {
             "an idle frame must not rebuild"
         );
 
-        state.pan = glam::Vec2::new(40.0, 12.0);
-        state.zoom = 3.0;
+        state.session.pan = glam::Vec2::new(40.0, 12.0);
+        state.session.zoom = 3.0;
         assert!(
             !state.navigator_needs_refresh(),
             "pan and zoom do not change the document"
@@ -3910,7 +3975,7 @@ mod viewport_geometry {
         assert!(state.navigator_needs_refresh(), "an edit must rebuild");
         state.note_navigator_refreshed();
 
-        state.document.width = 128;
+        state.session.document.width = 128;
         assert!(
             state.navigator_needs_refresh(),
             "a size change must rebuild even without an edit"
@@ -3928,7 +3993,7 @@ mod viewport_geometry {
         state.note_navigator_refreshed();
         assert!(!state.navigator_needs_refresh());
 
-        state.document.background_value = 13;
+        state.session.document.background_value = 13;
         assert!(
             state.navigator_needs_refresh(),
             "a paper change must rebuild the thumbnail"
@@ -3936,18 +4001,22 @@ mod viewport_geometry {
         state.note_navigator_refreshed();
         assert!(!state.navigator_needs_refresh());
 
-        let id = state.document.active_layer_id;
+        let id = state.session.document.active_layer_id;
         let bytes = state
+            .session
             .document
             .active_layer()
             .expect("layer")
             .storage_bytes();
-        state.history.push(Box::new(LayerPixelsDeltaCommand::new(
-            id,
-            "paint",
-            bytes.clone(),
-            bytes,
-        )));
+        state
+            .session
+            .history
+            .push(Box::new(LayerPixelsDeltaCommand::new(
+                id,
+                "paint",
+                bytes.clone(),
+                bytes,
+            )));
         assert!(
             state.navigator_needs_refresh(),
             "a committed edit must rebuild the thumbnail"
@@ -3965,7 +4034,7 @@ mod viewport_geometry {
         state.right_panel_w = 60.0;
         state.header_h = 20.0;
         state.footer_h = 30.0;
-        state.zoom = 2.0;
+        state.session.zoom = 2.0;
 
         let target = glam::Vec2::new(25.0, 75.0);
         state.pan_to_canvas_center(target);
@@ -3974,8 +4043,9 @@ mod viewport_geometry {
         let viewport_midpoint =
             glam::Vec2::new(win_w * 0.5, win_h * 0.5) + state.viewport_center_offset();
         let doc = glam::Vec2::new(100.0, 100.0);
-        let canvas_at_midpoint =
-            (viewport_midpoint - state.viewport_center(win_w, win_h)) / state.zoom + doc * 0.5;
+        let canvas_at_midpoint = (viewport_midpoint - state.viewport_center(win_w, win_h))
+            / state.session.zoom
+            + doc * 0.5;
 
         assert!(
             (canvas_at_midpoint - target).length() < 1e-3,
@@ -4003,7 +4073,7 @@ mod document_format_ui {
 
     fn sixteen_bit_state() -> AppState {
         let mut state = AppState::new(4, 4);
-        state.document = Document::new_with_format(4, 4, PixelFormat::Srgb16);
+        state.session.document = Document::new_with_format(4, 4, PixelFormat::Srgb16);
         state
     }
 
@@ -4054,10 +4124,10 @@ mod document_format_ui {
         use aurelia_core::layer::LayerBuffer;
 
         let mut state = sixteen_bit_state();
-        let id = state.document.active_layer_id;
+        let id = state.session.document.active_layer_id;
         let low = aurelia_core::pixel::srgb8_to_srgb16(90);
         let high = low + 128; // off-lattice
-        if let Some(layer) = state.document.get_layer_mut(id) {
+        if let Some(layer) = state.session.document.get_layer_mut(id) {
             // 4x4 pixels, four channels each.
             let mut channels = vec![0u16; 4 * 4 * 4];
             for pixel in channels.chunks_exact_mut(4) {
@@ -4103,9 +4173,9 @@ mod document_format_ui {
         use aurelia_core::pixel::srgb8_to_srgb16;
 
         let mut state = AppState::new(8, 8);
-        state.document = Document::new_with_format(8, 8, PixelFormat::Srgb16);
-        let id = state.document.active_layer_id;
-        let layer = state.document.get_layer_mut(id).expect("layer");
+        state.session.document = Document::new_with_format(8, 8, PixelFormat::Srgb16);
+        let id = state.session.document.active_layer_id;
+        let layer = state.session.document.get_layer_mut(id).expect("layer");
         let mut channels = vec![0u16; 8 * 8 * 4];
         for (index, pixel) in channels.chunks_exact_mut(4).enumerate() {
             let x = index as u32 % 8;
@@ -4165,7 +4235,8 @@ mod document_format_ui {
         );
         assert!(!wide.transform_session.is_active);
         assert!(
-            wide.document
+            wide.session
+                .document
                 .active_layer()
                 .and_then(|layer| layer.as_srgb16())
                 .is_some_and(|channels| channels.iter().any(|&c| c % 257 != 0)),
@@ -4180,42 +4251,56 @@ mod document_format_ui {
         use aurelia_core::history::LayerPixelsDeltaCommand;
 
         let mut wide = sixteen_bit_transform_state();
-        let id = wide.document.active_layer_id;
+        let id = wide.session.document.active_layer_id;
 
         // Two edits, then undo one, so both stack directions are non-empty and have
         // something to lose if cancel pushes or clears anything.
-        let base = wide.document.active_layer().expect("layer").storage_bytes();
+        let base = wide
+            .session
+            .document
+            .active_layer()
+            .expect("layer")
+            .storage_bytes();
         let mut first = base.clone();
         first[0] ^= 0xFF;
         let mut second = first.clone();
         second[1] ^= 0xFF;
-        if let Some(layer) = wide.document.get_layer_mut(id) {
+        if let Some(layer) = wide.session.document.get_layer_mut(id) {
             layer.write_storage_bytes(0, &first);
         }
-        wide.history.push(Box::new(LayerPixelsDeltaCommand::new(
-            id,
-            "seed one",
-            base,
-            first.clone(),
-        )));
-        if let Some(layer) = wide.document.get_layer_mut(id) {
+        wide.session
+            .history
+            .push(Box::new(LayerPixelsDeltaCommand::new(
+                id,
+                "seed one",
+                base,
+                first.clone(),
+            )));
+        if let Some(layer) = wide.session.document.get_layer_mut(id) {
             layer.write_storage_bytes(0, &second);
         }
-        wide.history.push(Box::new(LayerPixelsDeltaCommand::new(
-            id,
-            "seed two",
-            first.clone(),
-            second,
-        )));
-        wide.history.undo(&mut wide.document);
+        wide.session
+            .history
+            .push(Box::new(LayerPixelsDeltaCommand::new(
+                id,
+                "seed two",
+                first.clone(),
+                second,
+            )));
+        wide.session.history.undo(&mut wide.session.document);
 
-        let bytes = wide.document.get_layer(id).expect("layer").storage_bytes();
-        let format = wide.document.pixel_format;
-        let active = wide.document.active_layer_id;
-        let history_len = wide.history.len();
-        let can_undo = wide.history.can_undo();
-        let can_redo = wide.history.can_redo();
-        let generation = wide.history.generation();
+        let bytes = wide
+            .session
+            .document
+            .get_layer(id)
+            .expect("layer")
+            .storage_bytes();
+        let format = wide.session.document.pixel_format;
+        let active = wide.session.document.active_layer_id;
+        let history_len = wide.session.history.len();
+        let can_undo = wide.session.history.can_undo();
+        let can_redo = wide.session.history.can_redo();
+        let generation = wide.session.history.generation();
         let dirty = wide.is_dirty();
         assert!(
             can_undo && can_redo,
@@ -4228,7 +4313,11 @@ mod document_format_ui {
         wide.transform_session.transform.translation = Vec2::new(1.5, 0.5);
         wide.update_transform_preview();
         assert_ne!(
-            wide.document.get_layer(id).expect("layer").storage_bytes(),
+            wide.session
+                .document
+                .get_layer(id)
+                .expect("layer")
+                .storage_bytes(),
             bytes,
             "the preview must actually alter the layer, or this test proves nothing"
         );
@@ -4236,35 +4325,39 @@ mod document_format_ui {
         wide.cancel_transform_session();
 
         assert_eq!(
-            wide.document.get_layer(id).expect("layer").storage_bytes(),
+            wide.session
+                .document
+                .get_layer(id)
+                .expect("layer")
+                .storage_bytes(),
             bytes,
             "cancel must restore the layer's storage bytes exactly"
         );
         assert_eq!(
-            wide.document.pixel_format, format,
+            wide.session.document.pixel_format, format,
             "cancel must preserve the document format"
         );
         assert_eq!(
-            wide.document.active_layer_id, active,
+            wide.session.document.active_layer_id, active,
             "cancel must preserve the active layer"
         );
         assert_eq!(
-            wide.history.len(),
+            wide.session.history.len(),
             history_len,
             "cancel must not push or drop history"
         );
         assert_eq!(
-            wide.history.can_undo(),
+            wide.session.history.can_undo(),
             can_undo,
             "the undo stack must be untouched"
         );
         assert_eq!(
-            wide.history.can_redo(),
+            wide.session.history.can_redo(),
             can_redo,
             "the redo stack must be untouched"
         );
         assert_eq!(
-            wide.history.generation(),
+            wide.session.history.generation(),
             generation,
             "the history generation must not move"
         );
@@ -4287,12 +4380,22 @@ mod document_format_ui {
         wide.transform_session.interpolation = InterpolationMode::Bilinear;
         wide.transform_session.transform.translation = Vec2::new(1.5, 0.5);
         wide.update_transform_preview();
-        let once = wide.document.active_layer().expect("layer").storage_bytes();
+        let once = wide
+            .session
+            .document
+            .active_layer()
+            .expect("layer")
+            .storage_bytes();
 
         for _ in 0..4 {
             wide.update_transform_preview();
         }
-        let many = wide.document.active_layer().expect("layer").storage_bytes();
+        let many = wide
+            .session
+            .document
+            .active_layer()
+            .expect("layer")
+            .storage_bytes();
 
         assert_eq!(once, many, "preview must be idempotent, not cumulative");
     }
@@ -4417,7 +4520,7 @@ mod document_format_ui {
             "selection fill must work on a 16-bit document: {}",
             wide.status_message
         );
-        let layer = wide.document.active_layer().expect("layer");
+        let layer = wide.session.document.active_layer().expect("layer");
         assert_eq!(
             layer.format(),
             PixelFormat::Srgb16,
@@ -4438,7 +4541,7 @@ mod preferences_dialog {
         source.autosave_interval_secs = 45;
         source.undo_budget_mb = 64;
         source.jpeg_quality = 77;
-        source.document.theme = ThemeMode::Ember;
+        source.session.document.theme = ThemeMode::Ember;
         source.tenbit_enabled = true;
         source.left_panel_locked = true;
         source.recent_files = vec![std::path::PathBuf::from("C:/work/a.aur")];
@@ -4450,12 +4553,12 @@ mod preferences_dialog {
         assert_eq!(loaded.autosave_interval_secs, 45);
         assert_eq!(loaded.undo_budget_mb, 64);
         assert_eq!(loaded.jpeg_quality, 77);
-        assert_eq!(loaded.document.theme, ThemeMode::Ember);
+        assert_eq!(loaded.session.document.theme, ThemeMode::Ember);
         assert!(loaded.tenbit_enabled);
         assert!(loaded.left_panel_locked);
         assert_eq!(loaded.recent_files.len(), 1);
         assert_eq!(
-            loaded.history.max_bytes(),
+            loaded.session.history.max_bytes(),
             64 * 1024 * 1024,
             "loading the budget must apply it to the live history stack"
         );
@@ -4474,7 +4577,7 @@ mod preferences_dialog {
         assert_eq!(loaded.autosave_interval_secs, AUTOSAVE_INTERVAL_RANGE.0);
         assert_eq!(loaded.undo_budget_mb, UNDO_BUDGET_MB_RANGE.1);
         assert_eq!(loaded.jpeg_quality, 1);
-        assert_eq!(loaded.document.theme, ThemeMode::Dawn);
+        assert_eq!(loaded.session.document.theme, ThemeMode::Dawn);
         assert!(
             !loaded.tenbit_enabled,
             "10-bit presentation must default off"
@@ -4539,9 +4642,9 @@ mod preferences_dialog {
         assert!(!state.autosave_enabled);
         assert_eq!(state.autosave_interval_secs, 30);
         assert_eq!(state.undo_budget_mb, 32);
-        assert_eq!(state.history.max_bytes(), 32 * 1024 * 1024);
+        assert_eq!(state.session.history.max_bytes(), 32 * 1024 * 1024);
         assert_eq!(state.jpeg_quality, 55);
-        assert_eq!(state.document.theme, ThemeMode::Dusk);
+        assert_eq!(state.session.document.theme, ThemeMode::Dusk);
         assert!(state.tenbit_enabled);
         assert!(
             state.left_panel_locked,
@@ -4555,7 +4658,7 @@ mod preferences_dialog {
         state.autosave_interval_secs = 90;
         state.undo_budget_mb = 128;
         state.jpeg_quality = 61;
-        state.document.theme = ThemeMode::Ember;
+        state.session.document.theme = ThemeMode::Ember;
         state.open_preferences();
         assert!(state.show_preferences_dialog);
         assert!(state.preferences_error.is_none());
@@ -4683,7 +4786,7 @@ mod selection_modes {
 
         let mut s = state();
         s.commit_selection(rect(0.0, 0.0, 4.0, 4.0), SelectionCombineMode::Replace);
-        s.history.push(Box::new(Noop));
+        s.session.history.push(Box::new(Noop));
 
         // The document edit is newer, so the first undo must go to the document, not the mask.
         assert_eq!(s.undo_action(), Some("Noop"));
@@ -4702,13 +4805,13 @@ mod mask_editing {
     fn state_with_mask(format: PixelFormat) -> AppState {
         let mut state = AppState::new(8, 8);
         if format == PixelFormat::Srgb16 {
-            let id = state.document.active_layer_id;
-            if let Some(layer) = state.document.get_layer_mut(id) {
+            let id = state.session.document.active_layer_id;
+            if let Some(layer) = state.session.document.get_layer_mut(id) {
                 layer.convert_format(PixelFormat::Srgb16);
             }
         }
-        let id = state.document.active_layer_id;
-        state.document.add_layer_mask(id, None);
+        let id = state.session.document.active_layer_id;
+        state.session.document.add_layer_mask(id, None);
         state
     }
 
@@ -4716,14 +4819,19 @@ mod mask_editing {
     fn stroke_paints_mask_alpha_without_touching_pixels() {
         for format in [PixelFormat::Srgb8, PixelFormat::Srgb16] {
             let mut state = state_with_mask(format);
-            let id = state.document.active_layer_id;
-            let pixels_before = state.document.get_layer(id).expect("layer").storage_bytes();
+            let id = state.session.document.active_layer_id;
+            let pixels_before = state
+                .session
+                .document
+                .get_layer(id)
+                .expect("layer")
+                .storage_bytes();
             state.mask_editing = true;
 
             state.paint_mask_dab(glam::Vec2::new(4.0, 4.0));
             state.paint_mask_segment(glam::Vec2::new(2.0, 6.0), glam::Vec2::new(6.0, 6.0));
 
-            let layer = state.document.get_layer(id).expect("layer");
+            let layer = state.session.document.get_layer(id).expect("layer");
             assert_eq!(
                 layer.format(),
                 format,
@@ -4750,8 +4858,8 @@ mod mask_editing {
         assert!(!state.mask_editing, "no mask, nothing to edit");
         assert!(state.status_message.contains("Add a layer mask"));
 
-        let id = state.document.active_layer_id;
-        state.document.add_layer_mask(id, None);
+        let id = state.session.document.active_layer_id;
+        state.session.document.add_layer_mask(id, None);
         state.toggle_mask_editing();
         assert!(state.mask_editing);
         state.toggle_mask_editing();
@@ -4766,6 +4874,7 @@ mod mask_editing {
         state.mask_editing = true;
         state.paint_mask_dab(glam::Vec2::new(4.0, 4.0));
         let mask = state
+            .session
             .document
             .active_layer()
             .and_then(|layer| layer.mask.as_ref())
@@ -4872,8 +4981,8 @@ mod dpi_transitions {
     fn dpi_change_preserves_the_framed_canvas_region() {
         let mut state = AppState::new(1600, 1200);
         state.show_ui_panels = false;
-        state.zoom = 1.75;
-        state.pan = Vec2::new(84.0, -37.0);
+        state.session.zoom = 1.75;
+        state.session.pan = Vec2::new(84.0, -37.0);
 
         let before = state.viewport_canvas_fraction(1000, 800);
         state.apply_dpi_scale(1.0, 1.5);
@@ -4883,8 +4992,8 @@ mod dpi_transitions {
         assert!(close(before.1, after.1), "{before:?} vs {after:?}");
         assert!(close(before.2, after.2), "{before:?} vs {after:?}");
         assert!(close(before.3, after.3), "{before:?} vs {after:?}");
-        assert!(close(state.zoom, 1.75 * 1.5));
-        assert!(close(state.pan.x, 84.0 * 1.5));
+        assert!(close(state.session.zoom, 1.75 * 1.5));
+        assert!(close(state.session.pan.x, 84.0 * 1.5));
     }
 
     /// Panels are measured in physical pixels too, and the navigator must stop presenting an
@@ -4926,24 +5035,28 @@ mod dpi_transitions {
     fn dpi_round_trip_returns_to_the_original_view() {
         let mut state = AppState::new(900, 700);
         state.show_ui_panels = false;
-        state.zoom = 0.8;
-        state.pan = Vec2::new(-12.0, 40.0);
+        state.session.zoom = 0.8;
+        state.session.pan = Vec2::new(-12.0, 40.0);
 
         state.apply_dpi_scale(1.0, 1.25);
         state.apply_dpi_scale(1.25, 1.0);
-        assert!(close(state.zoom, 0.8), "zoom drifted to {}", state.zoom);
-        assert!(close(state.pan.x, -12.0) && close(state.pan.y, 40.0));
+        assert!(
+            close(state.session.zoom, 0.8),
+            "zoom drifted to {}",
+            state.session.zoom
+        );
+        assert!(close(state.session.pan.x, -12.0) && close(state.session.pan.y, 40.0));
     }
 
     /// A no-op transition (same scale) must not run the ratio maths at all.
     #[test]
     fn same_scale_is_a_no_op() {
         let mut state = AppState::new(100, 100);
-        state.zoom = 2.0;
-        state.pan = Vec2::new(3.0, 4.0);
+        state.session.zoom = 2.0;
+        state.session.pan = Vec2::new(3.0, 4.0);
         state.apply_dpi_scale(1.5, 1.5);
-        assert_eq!(state.zoom, 2.0);
-        assert_eq!(state.pan, Vec2::new(3.0, 4.0));
+        assert_eq!(state.session.zoom, 2.0);
+        assert_eq!(state.session.pan, Vec2::new(3.0, 4.0));
     }
 }
 
@@ -4955,13 +5068,13 @@ mod clipboard_actions {
 
     fn doc_with_pattern(format: PixelFormat) -> AppState {
         let mut state = AppState::new(8, 8);
-        let id = state.document.active_layer_id;
+        let id = state.session.document.active_layer_id;
         if format == PixelFormat::Srgb16 {
-            if let Some(layer) = state.document.get_layer_mut(id) {
+            if let Some(layer) = state.session.document.get_layer_mut(id) {
                 layer.convert_format(PixelFormat::Srgb16);
             }
         }
-        if let Some(layer) = state.document.get_layer_mut(id) {
+        if let Some(layer) = state.session.document.get_layer_mut(id) {
             match layer.buffer_mut() {
                 aurelia_core::layer::LayerBuffer::Srgb8(px) => {
                     for (i, p) in px.chunks_exact_mut(4).enumerate() {
@@ -4999,6 +5112,7 @@ mod clipboard_actions {
         assert_eq!((clip.width, clip.height), (4, 4));
 
         let source = state
+            .session
             .document
             .active_layer()
             .expect("layer")
@@ -5006,8 +5120,13 @@ mod clipboard_actions {
             .expect("16-bit")
             .to_vec();
         assert!(state.paste_clipboard());
-        assert_eq!(state.document.layers.len(), 2, "paste adds one layer");
+        assert_eq!(
+            state.session.document.layers.len(),
+            2,
+            "paste adds one layer"
+        );
         let pasted = state
+            .session
             .document
             .active_layer()
             .expect("pasted")
@@ -5017,19 +5136,24 @@ mod clipboard_actions {
         let at = ((2 * 8 + 2) * 4) as usize;
         assert_eq!(&pasted[at..at + 4], &source[at..at + 4]);
         assert_eq!(
-            state.document.active_layer().expect("pasted").format(),
+            state
+                .session
+                .document
+                .active_layer()
+                .expect("pasted")
+                .format(),
             PixelFormat::Srgb16
         );
 
         state.undo_action();
         assert_eq!(
-            state.document.layers.len(),
+            state.session.document.layers.len(),
             1,
             "undo removes the pasted layer"
         );
         state.redo_action();
         assert_eq!(
-            state.document.layers.len(),
+            state.session.document.layers.len(),
             2,
             "redo restores the pasted layer"
         );
@@ -5045,12 +5169,14 @@ mod clipboard_actions {
             Vec2::new(4.0, 4.0),
         ));
         let before = state
+            .session
             .document
             .active_layer()
             .expect("layer")
             .storage_bytes();
         assert!(state.cut_active_layer());
         let after = state
+            .session
             .document
             .active_layer()
             .expect("layer")
@@ -5064,11 +5190,12 @@ mod clipboard_actions {
             255,
             "outside the selection is untouched"
         );
-        assert_eq!(state.history.len(), 1, "cut is one undo step");
+        assert_eq!(state.session.history.len(), 1, "cut is one undo step");
 
         state.undo_action();
         assert_eq!(
             state
+                .session
                 .document
                 .active_layer()
                 .expect("layer")
@@ -5105,8 +5232,8 @@ mod clipboard_actions {
             px[3] = 255;
         }
         assert!(state.paste_external_image(4, 4, &rgba));
-        assert_eq!(state.document.layers.len(), 2);
-        let layer = state.document.active_layer().expect("layer");
+        assert_eq!(state.session.document.layers.len(), 2);
+        let layer = state.session.document.active_layer().expect("layer");
         let centre = ((8 * 16 + 8) * 4) as usize;
         let pixels = layer.as_srgb8().expect("8-bit");
         assert_eq!(pixels[centre], 200);
@@ -5122,17 +5249,19 @@ mod layer_styles_ui {
     #[test]
     fn one_gesture_is_one_undo_step_and_undo_restores_the_stack() {
         let mut state = AppState::new(16, 16);
-        let id = state.document.active_layer_id;
+        let id = state.session.document.active_layer_id;
         assert!(state
+            .session
             .document
             .get_layer(id)
             .expect("layer")
             .styles
             .is_empty());
-        let depth = state.history.len();
+        let depth = state.session.history.len();
 
         state.begin_layer_style_edit(id);
         state
+            .session
             .document
             .get_layer_mut(id)
             .expect("layer")
@@ -5140,6 +5269,7 @@ mod layer_styles_ui {
             .stroke = Some(StrokeStyle::default());
         state.begin_layer_style_edit(id); // joining the same gesture must not reset the baseline
         state
+            .session
             .document
             .get_layer_mut(id)
             .expect("layer")
@@ -5148,11 +5278,12 @@ mod layer_styles_ui {
         state.finish_layer_style_edit();
 
         assert_eq!(
-            state.history.len(),
+            state.session.history.len(),
             depth + 1,
             "the whole gesture is one history step"
         );
         assert!(state
+            .session
             .document
             .get_layer(id)
             .expect("layer")
@@ -5160,6 +5291,7 @@ mod layer_styles_ui {
             .stroke
             .is_some());
         assert!(state
+            .session
             .document
             .get_layer(id)
             .expect("layer")
@@ -5170,6 +5302,7 @@ mod layer_styles_ui {
         state.undo_action();
         assert!(
             state
+                .session
                 .document
                 .get_layer(id)
                 .expect("layer")
@@ -5179,6 +5312,7 @@ mod layer_styles_ui {
         );
         state.redo_action();
         assert!(state
+            .session
             .document
             .get_layer(id)
             .expect("layer")
@@ -5190,11 +5324,11 @@ mod layer_styles_ui {
     #[test]
     fn a_gesture_that_changes_nothing_records_nothing() {
         let mut state = AppState::new(8, 8);
-        let id = state.document.active_layer_id;
-        let depth = state.history.len();
+        let id = state.session.document.active_layer_id;
+        let depth = state.session.history.len();
         state.begin_layer_style_edit(id);
         state.finish_layer_style_edit();
-        assert_eq!(state.history.len(), depth);
+        assert_eq!(state.session.history.len(), depth);
     }
 }
 
@@ -5205,8 +5339,8 @@ mod layer_style_transactions {
 
     fn state_with_two_layers() -> (AppState, u64, u64) {
         let mut state = AppState::new(16, 16);
-        let first = state.document.active_layer_id;
-        let second = state.document.add_layer(Some("Second".into()));
+        let first = state.session.document.active_layer_id;
+        let second = state.session.document.add_layer(Some("Second".into()));
         (state, first, second)
     }
 
@@ -5223,6 +5357,7 @@ mod layer_style_transactions {
             "starting a style gesture modifies the document"
         );
         state
+            .session
             .document
             .get_layer_mut(first)
             .expect("layer")
@@ -5236,9 +5371,10 @@ mod layer_style_transactions {
     #[test]
     fn switching_layers_commits_the_previous_gesture() {
         let (mut state, first, second) = state_with_two_layers();
-        let baseline = state.history.len();
+        let baseline = state.session.history.len();
         state.begin_layer_style_edit(first);
         state
+            .session
             .document
             .get_layer_mut(first)
             .expect("layer")
@@ -5246,15 +5382,21 @@ mod layer_style_transactions {
             .stroke = Some(StrokeStyle::default());
         state.begin_layer_style_edit(second);
         assert_eq!(
-            state.history.len(),
+            state.session.history.len(),
             baseline + 1,
             "first gesture is committed"
         );
         assert_eq!(
-            state.history.undo_entries().last().map(|entry| entry.label),
+            state
+                .session
+                .history
+                .undo_entries()
+                .last()
+                .map(|entry| entry.label),
             Some("Layer Style")
         );
         assert!(state
+            .session
             .document
             .get_layer(first)
             .expect("layer")
@@ -5271,6 +5413,7 @@ mod layer_style_transactions {
         let (mut state, first, _) = state_with_two_layers();
         state.begin_layer_style_edit(first);
         state
+            .session
             .document
             .get_layer_mut(first)
             .expect("layer")
@@ -5286,7 +5429,7 @@ mod layer_style_transactions {
             !state.is_dirty(),
             "the just-saved document must not be dirty"
         );
-        let entries = state.history.undo_entries();
+        let entries = state.session.history.undo_entries();
         assert_eq!(entries.last().map(|entry| entry.label), Some("Layer Style"));
     }
 }
@@ -5299,9 +5442,9 @@ mod autosave_paths {
     #[test]
     fn same_stem_in_different_folders_gets_different_snapshots() {
         let mut state = AppState::new(8, 8);
-        state.document_path = Some("C:/Art/poster.aur".into());
+        state.session.document_path = Some("C:/Art/poster.aur".into());
         let first = state.autosave_path();
-        state.document_path = Some("D:/Archive/poster.aur".into());
+        state.session.document_path = Some("D:/Archive/poster.aur".into());
         let second = state.autosave_path();
         assert_ne!(first, second, "same stem must not share a recovery file");
         assert!(first
@@ -5311,7 +5454,7 @@ mod autosave_paths {
             .ends_with("-autosave.aur"));
 
         // Windows paths are case-insensitive: the same file must map to the same snapshot.
-        state.document_path = Some("C:/ART/POSTER.AUR".into());
+        state.session.document_path = Some("C:/ART/POSTER.AUR".into());
         assert_eq!(first, state.autosave_path());
     }
 
@@ -5363,7 +5506,7 @@ mod copy_merged_16bit {
             pixels[at + 3] = 65535;
         }
         let mut state = AppState::new(4, 4);
-        state.document = doc;
+        state.session.document = doc;
         state.copy_merged();
 
         let image = state.clipboard.as_ref().expect("clipboard");
@@ -5403,7 +5546,7 @@ mod clipboard_16bit_round_trip {
             pixels[at + 3] = 65535;
         }
         let mut state = AppState::new(6, 6);
-        state.document = doc;
+        state.session.document = doc;
         state
     }
 
@@ -5412,7 +5555,7 @@ mod clipboard_16bit_round_trip {
         let mut state = sixteen_bit_state();
         assert!(state.copy_active_layer());
         assert!(state.paste_clipboard());
-        let pasted = state.document.active_layer().expect("pasted layer");
+        let pasted = state.session.document.active_layer().expect("pasted layer");
         assert_eq!(pasted.format(), PixelFormat::Srgb16);
         let pixels = pasted.as_srgb16().expect("16-bit");
         let at = (2 * 6 + 3) * 4;
@@ -5428,7 +5571,7 @@ mod clipboard_16bit_round_trip {
             .expect("layer")
             .convert_format(PixelFormat::Srgb8);
         let mut state = AppState::new(4, 4);
-        state.document = doc;
+        state.session.document = doc;
         state.copy_merged();
         let image = state.clipboard.as_ref().expect("clipboard");
         assert_eq!(image.format, PixelFormat::Srgb16);
@@ -5446,6 +5589,7 @@ mod text_tool_lifecycle {
         let mut state = AppState::new(64, 64);
         let id = state.create_text_layer_at(Vec2::new(8.0, 8.0), None);
         let config = state
+            .session
             .document
             .get_layer(id)
             .and_then(|layer| layer.text.as_ref())
@@ -5460,12 +5604,12 @@ mod text_tool_lifecycle {
     #[test]
     fn committing_an_empty_text_layer_discards_it() {
         let mut state = AppState::new(64, 64);
-        let before = state.document.layers.len();
+        let before = state.session.document.layers.len();
         state.create_text_layer_at(Vec2::new(8.0, 8.0), None);
-        assert_eq!(state.document.layers.len(), before + 1);
+        assert_eq!(state.session.document.layers.len(), before + 1);
         state.commit_active_text();
         assert_eq!(
-            state.document.layers.len(),
+            state.session.document.layers.len(),
             before,
             "empty type layer is dropped"
         );
@@ -5478,12 +5622,20 @@ mod text_tool_lifecycle {
         let id = state.create_text_layer_at(Vec2::new(8.0, 8.0), None);
         state.text.content = "Hello".to_string();
         state.sync_active_text_layer();
-        let before = state.document.layers.len();
+        let before = state.session.document.layers.len();
         state.commit_active_text();
-        assert_eq!(state.document.layers.len(), before, "typed text survives");
+        assert_eq!(
+            state.session.document.layers.len(),
+            before,
+            "typed text survives"
+        );
         assert_eq!(state.active_text_layer_id, None);
         assert_eq!(
-            state.document.get_layer(id).map(|l| l.text.is_some()),
+            state
+                .session
+                .document
+                .get_layer(id)
+                .map(|l| l.text.is_some()),
             Some(true)
         );
     }
@@ -5497,11 +5649,17 @@ mod text_tool_lifecycle {
 /// not restore what was deleted.
 impl AppState {
     fn layer_ids(&self) -> Vec<u64> {
-        self.document.layers.iter().map(|layer| layer.id).collect()
+        self.session
+            .document
+            .layers
+            .iter()
+            .map(|layer| layer.id)
+            .collect()
     }
 
     fn layers_not_in(&self, before: &[u64]) -> Vec<(usize, Layer)> {
-        self.document
+        self.session
+            .document
             .layers
             .iter()
             .enumerate()
@@ -5520,8 +5678,9 @@ impl AppState {
         if inserted.is_empty() {
             return;
         }
-        let active_after = self.document.active_layer_id;
-        self.history
+        let active_after = self.session.document.active_layer_id;
+        self.session
+            .history
             .push(Box::new(aurelia_core::history::LayersInsertedCommand {
                 description,
                 inserted,
@@ -5532,11 +5691,13 @@ impl AppState {
 
     /// Deletes a layer or folder (with descendants) as one undoable step.
     pub fn delete_layer_undoable(&mut self, id: u64) -> bool {
-        let Some((removed, active_before)) = self.document.delete_layer_capturing(id) else {
+        let Some((removed, active_before)) = self.session.document.delete_layer_capturing(id)
+        else {
             return false;
         };
-        let active_after = self.document.active_layer_id;
-        self.history
+        let active_after = self.session.document.active_layer_id;
+        self.session
+            .history
             .push(Box::new(aurelia_core::history::LayersRemovedCommand {
                 description: "Delete Layer",
                 removed,
@@ -5549,11 +5710,11 @@ impl AppState {
 
     /// Adds a raster layer, optionally inside a folder, as one undoable step.
     pub fn add_layer_undoable(&mut self, parent: Option<u64>) -> u64 {
-        let active_before = self.document.active_layer_id;
+        let active_before = self.session.document.active_layer_id;
         let before_ids = self.layer_ids();
-        let id = self.document.add_layer(None);
+        let id = self.session.document.add_layer(None);
         if let Some(parent) = parent {
-            self.document.set_layer_parent(id, Some(parent));
+            self.session.document.set_layer_parent(id, Some(parent));
         }
         self.push_inserted_layers("Add Layer", &before_ids, active_before);
         self.set_status(format!("Added Layer {id}"));
@@ -5562,11 +5723,11 @@ impl AppState {
 
     /// Adds a group folder as one undoable step.
     pub fn add_group_undoable(&mut self, parent: Option<u64>) -> u64 {
-        let active_before = self.document.active_layer_id;
+        let active_before = self.session.document.active_layer_id;
         let before_ids = self.layer_ids();
-        let id = self.document.add_group(None);
+        let id = self.session.document.add_group(None);
         if let Some(parent) = parent {
-            self.document.set_layer_parent(id, Some(parent));
+            self.session.document.set_layer_parent(id, Some(parent));
         }
         self.push_inserted_layers("Add Folder", &before_ids, active_before);
         self.set_status(format!("Added Folder {id}"));
@@ -5579,9 +5740,9 @@ impl AppState {
         kind: aurelia_core::layer::AdjustmentType,
         name: Option<String>,
     ) -> u64 {
-        let active_before = self.document.active_layer_id;
+        let active_before = self.session.document.active_layer_id;
         let before_ids = self.layer_ids();
-        let id = self.document.add_adjustment_layer(kind, name);
+        let id = self.session.document.add_adjustment_layer(kind, name);
         self.push_inserted_layers("Add Adjustment Layer", &before_ids, active_before);
         self.set_status(format!("Added Adjustment Layer {id}"));
         id
@@ -5589,10 +5750,10 @@ impl AppState {
 
     /// Duplicates a layer (or a folder with its descendants) as one undoable step.
     pub fn duplicate_layer_undoable(&mut self, id: u64) -> Option<u64> {
-        let active_before = self.document.active_layer_id;
+        let active_before = self.session.document.active_layer_id;
         let before_ids = self.layer_ids();
-        self.document.active_layer_id = id;
-        let new_id = self.document.duplicate_active_layer()?;
+        self.session.document.active_layer_id = id;
+        let new_id = self.session.document.duplicate_active_layer()?;
         self.push_inserted_layers("Duplicate Layer", &before_ids, active_before);
         Some(new_id)
     }
@@ -5600,10 +5761,11 @@ impl AppState {
     /// Ungroups a folder as one undoable step: undo restores the folder and re-parents its
     /// direct children to it.
     pub fn ungroup_undoable(&mut self, id: u64) -> bool {
-        let Some(capture) = self.document.ungroup_capturing(id) else {
+        let Some(capture) = self.session.document.ungroup_capturing(id) else {
             return false;
         };
-        self.history
+        self.session
+            .history
             .push(Box::new(aurelia_core::history::UngroupCommand {
                 group: capture.group,
                 target_parent: capture.target_parent,
@@ -5623,7 +5785,7 @@ impl AppState {
         description: &'static str,
         edit: impl FnOnce(&mut Layer),
     ) {
-        let Some(layer) = self.document.get_layer_mut(id) else {
+        let Some(layer) = self.session.document.get_layer_mut(id) else {
             return;
         };
         let before = aurelia_core::history::LayerDiscreteProperties::of(layer);
@@ -5632,7 +5794,8 @@ impl AppState {
         if before == after {
             return;
         }
-        self.history
+        self.session
+            .history
             .push(Box::new(aurelia_core::history::LayerDiscreteCommand {
                 description,
                 layer_id: id,
@@ -5646,7 +5809,8 @@ impl AppState {
         &self,
         id: u64,
     ) -> Option<aurelia_core::history::LayerDiscreteProperties> {
-        self.document
+        self.session
+            .document
             .get_layer(id)
             .map(aurelia_core::history::LayerDiscreteProperties::of)
     }
@@ -5664,7 +5828,8 @@ impl AppState {
         if before == after {
             return;
         }
-        self.history
+        self.session
+            .history
             .push(Box::new(aurelia_core::history::LayerDiscreteCommand {
                 description,
                 layer_id: id,
@@ -5680,11 +5845,13 @@ impl AppState {
         edit: impl FnOnce(&mut Document),
     ) {
         let before = self
+            .session
             .document
             .get_layer(id)
             .and_then(|layer| layer.mask.clone());
-        edit(&mut self.document);
+        edit(&mut self.session.document);
         let after = self
+            .session
             .document
             .get_layer(id)
             .and_then(|layer| layer.mask.clone());
@@ -5692,7 +5859,8 @@ impl AppState {
             return;
         }
         self.mask_overlay_dirty = true;
-        self.history
+        self.session
+            .history
             .push(Box::new(aurelia_core::history::LayerMaskCommand {
                 description,
                 layer_id: id,
@@ -5721,6 +5889,7 @@ impl AppState {
     /// Enables or disables a layer mask, undoably.
     pub fn toggle_layer_mask_undoable(&mut self, id: u64) {
         let next = !self
+            .session
             .document
             .get_layer(id)
             .and_then(|layer| layer.mask.as_ref())
@@ -5778,16 +5947,16 @@ mod layer_lifecycle_tests {
         let mut state = AppState::new(32, 32);
         let id = state.add_layer_undoable(None);
         state.mark_saved();
-        let count = state.document.layers.len();
+        let count = state.session.document.layers.len();
 
         assert!(state.delete_layer_undoable(id));
         assert!(state.is_dirty(), "a delete must be unsaved work");
-        assert_eq!(state.document.layers.len(), count - 1);
+        assert_eq!(state.session.document.layers.len(), count - 1);
 
-        state.history.undo(&mut state.document);
-        assert_eq!(state.document.layers.len(), count);
+        state.session.history.undo(&mut state.session.document);
+        assert_eq!(state.session.document.layers.len(), count);
         assert!(
-            state.document.get_layer(id).is_some(),
+            state.session.document.get_layer(id).is_some(),
             "undo restores the layer"
         );
     }
@@ -5798,24 +5967,32 @@ mod layer_lifecycle_tests {
         let group = state.add_group_undoable(None);
         let child = state.add_layer_undoable(Some(group));
         assert_eq!(
-            state.document.get_layer(child).and_then(|l| l.parent_id),
+            state
+                .session
+                .document
+                .get_layer(child)
+                .and_then(|l| l.parent_id),
             Some(group)
         );
         state.mark_saved();
-        let count = state.document.layers.len();
+        let count = state.session.document.layers.len();
 
         assert!(state.delete_layer_undoable(group));
         assert!(
-            state.document.get_layer(child).is_none(),
+            state.session.document.get_layer(child).is_none(),
             "children are removed too"
         );
 
-        state.history.undo(&mut state.document);
-        assert_eq!(state.document.layers.len(), count);
-        assert!(state.document.get_layer(group).is_some());
-        assert!(state.document.get_layer(child).is_some());
+        state.session.history.undo(&mut state.session.document);
+        assert_eq!(state.session.document.layers.len(), count);
+        assert!(state.session.document.get_layer(group).is_some());
+        assert!(state.session.document.get_layer(child).is_some());
         assert_eq!(
-            state.document.get_layer(child).and_then(|l| l.parent_id),
+            state
+                .session
+                .document
+                .get_layer(child)
+                .and_then(|l| l.parent_id),
             Some(group)
         );
     }
@@ -5823,53 +6000,56 @@ mod layer_lifecycle_tests {
     #[test]
     fn adding_and_duplicating_layers_are_undoable() {
         let mut state = AppState::new(32, 32);
-        let base = state.document.layers[0].id;
-        let count = state.document.layers.len();
+        let base = state.session.document.layers[0].id;
+        let count = state.session.document.layers.len();
 
         state.add_layer_undoable(None);
         assert!(state.is_dirty());
-        assert_eq!(state.document.layers.len(), count + 1);
-        state.history.undo(&mut state.document);
-        assert_eq!(state.document.layers.len(), count);
+        assert_eq!(state.session.document.layers.len(), count + 1);
+        state.session.history.undo(&mut state.session.document);
+        assert_eq!(state.session.document.layers.len(), count);
 
         let duplicate = state.duplicate_layer_undoable(base).expect("duplicate");
-        assert_eq!(state.document.layers.len(), count + 1);
-        state.history.undo(&mut state.document);
-        assert_eq!(state.document.layers.len(), count);
-        assert!(state.document.get_layer(duplicate).is_none());
+        assert_eq!(state.session.document.layers.len(), count + 1);
+        state.session.history.undo(&mut state.session.document);
+        assert_eq!(state.session.document.layers.len(), count);
+        assert!(state.session.document.get_layer(duplicate).is_none());
     }
 
     #[test]
     fn mask_and_visibility_changes_are_undoable_and_dirty() {
         let mut state = AppState::new(32, 32);
-        let id = state.document.layers[0].id;
+        let id = state.session.document.layers[0].id;
         state.mark_saved();
 
         state.add_layer_mask_undoable(id);
         assert!(state
+            .session
             .document
             .get_layer(id)
             .is_some_and(|l| l.mask.is_some()));
         assert!(state.is_dirty());
-        state.history.undo(&mut state.document);
+        state.session.history.undo(&mut state.session.document);
         assert!(state
+            .session
             .document
             .get_layer(id)
             .is_some_and(|l| l.mask.is_none()));
 
         let visible = state
+            .session
             .document
             .get_layer(id)
             .map(|l| l.visible)
             .unwrap_or(true);
         state.edit_layer_discrete(id, "Layer Visibility", |layer| layer.visible = !visible);
         assert_ne!(
-            state.document.get_layer(id).map(|l| l.visible),
+            state.session.document.get_layer(id).map(|l| l.visible),
             Some(visible)
         );
-        state.history.undo(&mut state.document);
+        state.session.history.undo(&mut state.session.document);
         assert_eq!(
-            state.document.get_layer(id).map(|l| l.visible),
+            state.session.document.get_layer(id).map(|l| l.visible),
             Some(visible)
         );
     }
@@ -5880,6 +6060,7 @@ mod layer_lifecycle_tests {
         let group = state.add_group_undoable(None);
         let child = state.add_layer_undoable(Some(group));
         let group_index = state
+            .session
             .document
             .layers
             .iter()
@@ -5889,9 +6070,10 @@ mod layer_lifecycle_tests {
 
         assert!(state.ungroup_undoable(group));
         assert!(state.is_dirty(), "an ungroup is unsaved work");
-        assert!(state.document.get_layer(group).is_none());
+        assert!(state.session.document.get_layer(group).is_none());
         assert_eq!(
             state
+                .session
                 .document
                 .get_layer(child)
                 .and_then(|layer| layer.parent_id),
@@ -5899,13 +6081,14 @@ mod layer_lifecycle_tests {
             "children are released to the folder's parent"
         );
 
-        state.history.undo(&mut state.document);
+        state.session.history.undo(&mut state.session.document);
         assert!(
-            state.document.get_layer(group).is_some(),
+            state.session.document.get_layer(group).is_some(),
             "undo restores the folder"
         );
         assert_eq!(
             state
+                .session
                 .document
                 .layers
                 .iter()
@@ -5915,6 +6098,7 @@ mod layer_lifecycle_tests {
         );
         assert_eq!(
             state
+                .session
                 .document
                 .get_layer(child)
                 .and_then(|layer| layer.parent_id),
@@ -5922,13 +6106,14 @@ mod layer_lifecycle_tests {
             "children are re-parented to the restored folder"
         );
 
-        state.history.redo(&mut state.document);
+        state.session.history.redo(&mut state.session.document);
         assert!(
-            state.document.get_layer(group).is_none(),
+            state.session.document.get_layer(group).is_none(),
             "redo ungroups again"
         );
         assert_eq!(
             state
+                .session
                 .document
                 .get_layer(child)
                 .and_then(|layer| layer.parent_id),
@@ -5945,9 +6130,10 @@ mod layer_lifecycle_tests {
         state.mark_saved();
 
         assert!(state.ungroup_undoable(inner));
-        assert!(state.document.get_layer(inner).is_none());
+        assert!(state.session.document.get_layer(inner).is_none());
         assert_eq!(
             state
+                .session
                 .document
                 .get_layer(child)
                 .and_then(|layer| layer.parent_id),
@@ -5955,10 +6141,11 @@ mod layer_lifecycle_tests {
             "children move up into the outer folder"
         );
 
-        state.history.undo(&mut state.document);
-        assert!(state.document.get_layer(inner).is_some());
+        state.session.history.undo(&mut state.session.document);
+        assert!(state.session.document.get_layer(inner).is_some());
         assert_eq!(
             state
+                .session
                 .document
                 .get_layer(child)
                 .and_then(|layer| layer.parent_id),
@@ -5966,6 +6153,7 @@ mod layer_lifecycle_tests {
         );
         assert_eq!(
             state
+                .session
                 .document
                 .get_layer(inner)
                 .and_then(|layer| layer.parent_id),
@@ -5981,7 +6169,7 @@ mod layer_flag_tests {
     #[test]
     fn lock_and_clip_toggles_are_undoable_and_dirty() {
         let mut state = AppState::new(16, 16);
-        let id = state.document.layers[0].id;
+        let id = state.session.document.layers[0].id;
         state.mark_saved();
         let before = state.layer_discrete(id).expect("layer");
 
@@ -5990,17 +6178,17 @@ mod layer_flag_tests {
             layer.alpha_locked = true;
         });
         assert!(state.is_dirty(), "lock changes are unsaved work");
-        let layer = state.document.get_layer(id).expect("layer");
+        let layer = state.session.document.get_layer(id).expect("layer");
         assert!(layer.locked && layer.alpha_locked);
 
-        state.history.undo(&mut state.document);
+        state.session.history.undo(&mut state.session.document);
         assert_eq!(state.layer_discrete(id), Some(before));
     }
 
     #[test]
     fn moving_a_layer_between_folders_is_undoable() {
         let mut state = AppState::new(16, 16);
-        let base = state.document.layers[0].id;
+        let base = state.session.document.layers[0].id;
         let group = state.add_group_undoable(None);
         state.mark_saved();
         let before = state.layer_discrete(base).expect("layer");
@@ -6011,11 +6199,15 @@ mod layer_flag_tests {
         });
         assert!(state.is_dirty());
         assert_eq!(
-            state.document.get_layer(base).and_then(|l| l.parent_id),
+            state
+                .session
+                .document
+                .get_layer(base)
+                .and_then(|l| l.parent_id),
             Some(group)
         );
 
-        state.history.undo(&mut state.document);
+        state.session.history.undo(&mut state.session.document);
         assert_eq!(state.layer_discrete(base), Some(before));
     }
 }
@@ -6033,7 +6225,7 @@ impl AppState {
             return;
         }
         self.commit_layer_property_edit();
-        let Some(layer) = self.document.get_layer(id) else {
+        let Some(layer) = self.session.document.get_layer(id) else {
             return;
         };
         self.property_session = Some(PropertyEditSession {
@@ -6049,14 +6241,15 @@ impl AppState {
         let Some(session) = self.property_session.take() else {
             return;
         };
-        let Some(layer) = self.document.get_layer(session.layer_id) else {
+        let Some(layer) = self.session.document.get_layer(session.layer_id) else {
             return;
         };
         let after = aurelia_core::history::LayerPropertiesSnapshot::of(layer);
         if after == session.before {
             return;
         }
-        self.history
+        self.session
+            .history
             .push(Box::new(aurelia_core::history::LayerPropertiesCommand {
                 description: session.description,
                 layer_id: session.layer_id,
@@ -6080,59 +6273,64 @@ mod property_transaction_tests {
     #[test]
     fn an_opacity_drag_is_one_undo_step() {
         let mut state = AppState::new(16, 16);
-        let id = state.document.layers[0].id;
+        let id = state.session.document.layers[0].id;
         state.mark_saved();
-        let generation_before = state.history.generation();
+        let generation_before = state.session.history.generation();
 
         state.begin_layer_property_edit(id, "Layer Opacity");
         for value in [0.9, 0.7, 0.5] {
-            state.document.layers[0].opacity = value;
+            state.session.document.layers[0].opacity = value;
         }
         state.commit_layer_property_edit();
 
         assert_eq!(
-            state.history.generation(),
+            state.session.history.generation(),
             generation_before + 1,
             "one step"
         );
         assert!(state.is_dirty());
         assert_eq!(
-            state.history.undo_entries().last().map(|entry| entry.label),
+            state
+                .session
+                .history
+                .undo_entries()
+                .last()
+                .map(|entry| entry.label),
             Some("Layer Opacity")
         );
 
-        state.history.undo(&mut state.document);
-        assert_eq!(state.document.layers[0].opacity, 1.0);
+        state.session.history.undo(&mut state.session.document);
+        assert_eq!(state.session.document.layers[0].opacity, 1.0);
     }
 
     #[test]
     fn a_rename_is_one_undo_step() {
         let mut state = AppState::new(16, 16);
-        let id = state.document.layers[0].id;
+        let id = state.session.document.layers[0].id;
         state.mark_saved();
 
         state.begin_layer_property_edit(id, "Rename Layer");
         for name in ["A", "Ar", "Art"] {
-            state.document.layers[0].name = name.to_string();
+            state.session.document.layers[0].name = name.to_string();
         }
         state.commit_layer_property_edit();
-        assert_eq!(state.document.layers[0].name, "Art");
+        assert_eq!(state.session.document.layers[0].name, "Art");
 
-        state.history.undo(&mut state.document);
-        assert_eq!(state.document.layers[0].name, "Layer 1");
+        state.session.history.undo(&mut state.session.document);
+        assert_eq!(state.session.document.layers[0].name, "Layer 1");
     }
 
     #[test]
     fn a_transaction_that_changed_nothing_records_no_step() {
         let mut state = AppState::new(16, 16);
-        let id = state.document.layers[0].id;
+        let id = state.session.document.layers[0].id;
         state.mark_saved();
-        let generation_before = state.history.generation();
+        let generation_before = state.session.history.generation();
 
         state.begin_layer_property_edit(id, "Layer Opacity");
         state.commit_layer_property_edit();
 
-        assert_eq!(state.history.generation(), generation_before);
+        assert_eq!(state.session.history.generation(), generation_before);
         assert!(
             !state.is_dirty(),
             "clicking a slider without moving it is not an edit"
@@ -6142,22 +6340,31 @@ mod property_transaction_tests {
     #[test]
     fn switching_layers_commits_the_previous_transaction() {
         let mut state = AppState::new(16, 16);
-        let first = state.document.layers[0].id;
+        let first = state.session.document.layers[0].id;
         let second = state.add_layer_undoable(None);
         state.mark_saved();
 
         state.begin_layer_property_edit(first, "Layer Opacity");
-        if let Some(layer) = state.document.get_layer_mut(first) {
+        if let Some(layer) = state.session.document.get_layer_mut(first) {
             layer.opacity = 0.25;
         }
         state.begin_layer_property_edit(second, "Layer Opacity");
         assert_eq!(
-            state.history.undo_entries().last().map(|entry| entry.label),
+            state
+                .session
+                .history
+                .undo_entries()
+                .last()
+                .map(|entry| entry.label),
             Some("Layer Opacity")
         );
         state.commit_layer_property_edit();
         assert_eq!(
-            state.document.get_layer(first).map(|layer| layer.opacity),
+            state
+                .session
+                .document
+                .get_layer(first)
+                .map(|layer| layer.opacity),
             Some(0.25)
         );
     }
@@ -6176,6 +6383,7 @@ mod property_transaction_tests {
 
         state.begin_layer_property_edit(id, "Adjustment Layer");
         if let Some(adjustment) = state
+            .session
             .document
             .get_layer_mut(id)
             .and_then(|layer| layer.adjustment.as_mut())
@@ -6189,6 +6397,7 @@ mod property_transaction_tests {
 
         let configured = |state: &AppState| {
             state
+                .session
                 .document
                 .get_layer(id)
                 .and_then(|layer| layer.adjustment.as_ref())
@@ -6200,7 +6409,7 @@ mod property_transaction_tests {
                 })
         };
         assert_eq!(configured(&state), Some(40.0));
-        state.history.undo(&mut state.document);
+        state.session.history.undo(&mut state.session.document);
         assert_eq!(
             configured(&state),
             Some(0.0),
@@ -6263,8 +6472,9 @@ impl AppState {
     /// Saves the active layer's style stack under the name in `style_preset_name`. An existing
     /// preset with the same name is replaced; otherwise the list grows within the store bound.
     pub fn save_current_style_preset(&mut self) -> bool {
-        let active_id = self.document.active_layer_id;
+        let active_id = self.session.document.active_layer_id;
         let Some(styles) = self
+            .session
             .document
             .get_layer(active_id)
             .map(|layer| layer.styles.clone())
@@ -6312,8 +6522,9 @@ impl AppState {
         let Some(preset) = self.style_presets.get(index).cloned() else {
             return false;
         };
-        let active_id = self.document.active_layer_id;
+        let active_id = self.session.document.active_layer_id;
         let stylable = self
+            .session
             .document
             .get_layer(active_id)
             .is_some_and(|layer| layer.is_raster() || layer.is_text());
@@ -6322,7 +6533,7 @@ impl AppState {
             return false;
         }
         self.begin_layer_style_edit(active_id);
-        if let Some(layer) = self.document.get_layer_mut(active_id) {
+        if let Some(layer) = self.session.document.get_layer_mut(active_id) {
             layer.styles = preset.styles;
         }
         self.finish_layer_style_edit();
@@ -6378,8 +6589,8 @@ mod style_preset_tests {
         std::env::set_var("AURELIA_STYLE_PRESETS_PATH", &path);
 
         let mut state = AppState::new(32, 32);
-        let id = state.document.layers[0].id;
-        if let Some(layer) = state.document.get_layer_mut(id) {
+        let id = state.session.document.layers[0].id;
+        if let Some(layer) = state.session.document.get_layer_mut(id) {
             layer.styles.inner_glow = Some(InnerGlowStyle {
                 radius: 3.0,
                 color: aurelia_core::color::Color::WHITE,
@@ -6397,10 +6608,13 @@ mod style_preset_tests {
         loaded.mark_saved();
 
         assert!(loaded.apply_style_preset(0));
-        assert!(loaded.document.layers[0].styles.inner_glow.is_some());
+        assert!(loaded.session.document.layers[0]
+            .styles
+            .inner_glow
+            .is_some());
         assert!(loaded.is_dirty(), "applying a preset is an undoable edit");
-        loaded.history.undo(&mut loaded.document);
-        assert!(loaded.document.layers[0].styles.is_empty());
+        loaded.session.history.undo(&mut loaded.session.document);
+        assert!(loaded.session.document.layers[0].styles.is_empty());
 
         assert!(loaded.delete_style_preset(0));
         assert!(loaded.style_presets.is_empty());
