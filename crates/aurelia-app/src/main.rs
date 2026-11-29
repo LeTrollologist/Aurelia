@@ -3533,6 +3533,12 @@ unsafe extern "system" fn window_proc_impl(
             }
 
             // 8c. Close a tab requested by the strip. Dirty tabs need the host's prompt.
+            if let Some(scope) = app.state.pending_close_scope.take() {
+                let ids = app.state.close_scope_targets(scope);
+                if !prompt_and_close_tabs(app, hwnd, ids) {
+                    app.state.set_status("Close cancelled");
+                }
+            }
             if let Some(id) = app.state.pending_tab_close.take() {
                 if confirm_discard_tab(hwnd, &app.state, id) {
                     if app.state.close_tab(id) {
@@ -3904,6 +3910,50 @@ unsafe fn confirm_discard_unsaved(hwnd: HWND, state: &mut AppState) -> bool {
         caption.as_ptr(),
         0x0000_0004 | 0x0000_0030,
     ) == 6
+}
+
+/// Prompts for each dirty tab in `ids` (Save / Discard / Cancel), then closes the tabs. Returns
+/// false when the user cancels or a save is cancelled/fails.
+unsafe fn prompt_and_close_tabs(app: &mut AureliaDesktopApp, hwnd: HWND, ids: Vec<u64>) -> bool {
+    for id in ids {
+        if app.state.tab_dirty(id).unwrap_or(false) {
+            let title = app
+                .state
+                .tab_title(id)
+                .unwrap_or_else(|| "Untitled".to_string());
+            let text = to_wide(&format!(
+                "'{title}' has unsaved changes.\n\nSave before closing?"
+            ));
+            let caption = to_wide("Aurelia");
+            let answer = MessageBoxW(
+                hwnd,
+                text.as_ptr(),
+                caption.as_ptr(),
+                0x0000_0003 | 0x0000_0030, // MB_YESNOCANCEL | MB_ICONWARNING
+            );
+            match answer {
+                2 => return false,
+                6 => {
+                    if !app.state.switch_to_tab(id) && app.state.active_session_id != id {
+                        return false;
+                    }
+                    let saved = if app.state.session.document_path.is_some() {
+                        app.state.quick_save()
+                    } else if let Some(path) = aurelia_ui::save_project_dialog() {
+                        app.state.save_project_to(&path).is_ok()
+                    } else {
+                        false
+                    };
+                    if !saved {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        app.state.close_tab(id);
+    }
+    true
 }
 
 /// Unsaved-changes guard for closing one tab (the active document guard is separate).

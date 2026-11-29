@@ -73,6 +73,21 @@ impl DocumentSession {
 /// Serialises tests that set the process-global style-library path override.
 pub(crate) static STYLE_LIBRARY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
+/// Serialises tests that set the process-global autosave-directory override.
+pub(crate) static AUTOSAVE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AUTOSAVE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_autosave_dir(dir: Option<std::path::PathBuf>) {
+    TEST_AUTOSAVE_DIR.with(|slot| *slot.borrow_mut() = dir);
+}
+
 /// One in-progress coalesced property edit (rename, opacity drag, adjustment sliders), so a
 /// whole gesture becomes a single undo step.
 #[derive(Debug, Clone)]
@@ -617,6 +632,8 @@ pub struct AppState {
     pub tab_order: Vec<u64>,
     /// Set by the tab strip; the host asks about unsaved changes before calling `close_tab`.
     pub pending_tab_close: Option<u64>,
+    /// Set by the tab strip's context menu; the host prompts per dirty tab and closes.
+    pub pending_close_scope: Option<CloseTabScope>,
     pub brush: BrushSettings,
     pub symmetry: SymmetryConfig,
     pub selection: Option<SelectionMask>,
@@ -978,6 +995,7 @@ impl AppState {
             parked_tabs: Vec::new(),
             tab_order: vec![1],
             pending_tab_close: None,
+            pending_close_scope: None,
             brush: BrushSettings::default(),
             symmetry: SymmetryConfig::default(),
             selection: None,
@@ -3445,7 +3463,12 @@ impl AppState {
 
     /// `%LOCALAPPDATA%\Aurelia\autosave` (temp dir fallback).
     pub fn autosave_dir() -> PathBuf {
-        // An override keeps tests and portable installs off the real profile.
+        // Tests use a thread-local override so parallel tests cannot redirect each other; a
+        // process-wide environment variable is only a portable-install escape hatch.
+        #[cfg(test)]
+        if let Some(dir) = TEST_AUTOSAVE_DIR.with(|dir| dir.borrow().clone()) {
+            return dir;
+        }
         if let Some(dir) = std::env::var_os("AURELIA_AUTOSAVE_DIR") {
             return PathBuf::from(dir);
         }
@@ -6843,6 +6866,27 @@ pub struct TabInfo {
     pub title: String,
     pub dirty: bool,
     pub active: bool,
+    pub memory_bytes: usize,
+}
+
+/// Which tabs a close command applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTabScope {
+    All,
+    Others,
+}
+
+impl DocumentSession {
+    /// Approximate retained memory: layer storage plus the undo stack's retained bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        let layers: usize = self
+            .document
+            .layers
+            .iter()
+            .map(|layer| layer.storage_len())
+            .sum();
+        layers + self.history.retained_bytes()
+    }
 }
 
 impl AppState {
@@ -6915,6 +6959,7 @@ impl AppState {
                         title: Self::session_title(&self.session),
                         dirty: Self::session_dirty(&self.session),
                         active: true,
+                        memory_bytes: self.session.estimated_bytes(),
                     })
                 } else {
                     self.parked_tabs
@@ -6925,6 +6970,7 @@ impl AppState {
                             title: Self::session_title(&tab.session),
                             dirty: Self::session_dirty(&tab.session),
                             active: false,
+                            memory_bytes: tab.session.estimated_bytes(),
                         })
                 }
             })
@@ -7237,11 +7283,8 @@ mod tab_tests {
 
 #[cfg(test)]
 mod autosave_multi_tab_tests {
-    use super::AppState;
+    use super::{AppState, AUTOSAVE_ENV_LOCK};
     use aurelia_core::document::Document;
-    use std::sync::Mutex;
-
-    static AUTOSAVE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn snapshots() -> usize {
         std::fs::read_dir(AppState::autosave_dir())
@@ -7268,7 +7311,7 @@ mod autosave_multi_tab_tests {
             std::env::temp_dir().join(format!("aurelia-multi-autosave-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("temp dir");
-        std::env::set_var("AURELIA_AUTOSAVE_DIR", &directory);
+        super::set_test_autosave_dir(Some(directory.clone()));
 
         let mut state = AppState::new(8, 8);
         state.autosave_interval_secs = 0;
@@ -7286,7 +7329,7 @@ mod autosave_multi_tab_tests {
         assert_eq!(snapshots(), 1, "closing a tab removes its snapshot");
         assert!(state.tab_dirty(first).unwrap());
 
-        std::env::remove_var("AURELIA_AUTOSAVE_DIR");
+        super::set_test_autosave_dir(None);
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -7339,5 +7382,186 @@ mod tab_cap_tests {
             "the refusal is visible: {}",
             state.status_message
         );
+    }
+}
+
+/// Tab memory accounting and close-scope targets for the Phase 4 hardening.
+impl AppState {
+    /// Warn when all open tabs together reach this much estimated memory.
+    pub const MEMORY_WARNING_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+    pub fn session_bytes(&self, id: u64) -> Option<usize> {
+        if id == self.active_session_id {
+            Some(self.session.estimated_bytes())
+        } else {
+            self.parked_tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| tab.session.estimated_bytes())
+        }
+    }
+
+    pub fn total_session_bytes(&self) -> usize {
+        self.session.estimated_bytes()
+            + self
+                .parked_tabs
+                .iter()
+                .map(|tab| tab.session.estimated_bytes())
+                .sum::<usize>()
+    }
+
+    /// Tab ids a close command applies to, in display order.
+    pub fn close_scope_targets(&self, scope: CloseTabScope) -> Vec<u64> {
+        match scope {
+            CloseTabScope::All => self.tab_order.clone(),
+            CloseTabScope::Others => self
+                .tab_order
+                .iter()
+                .copied()
+                .filter(|id| *id != self.active_session_id)
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tab_hardening_tests {
+    use super::{AppState, CloseTabScope};
+    use aurelia_core::document::Document;
+
+    #[test]
+    fn saving_the_active_tab_leaves_the_other_tab_dirty() {
+        let mut state = AppState::new(8, 8);
+        state.mark_editor_dirty();
+        let first = state.active_session_id;
+        state.session.document_path = Some(std::path::PathBuf::from("first.aur"));
+        let second = state.open_document_in_tab(Document::new(8, 8));
+        state.session.document_path = Some(std::path::PathBuf::from("second.aur"));
+        state.mark_editor_dirty();
+        assert!(state.tab_dirty(first).unwrap());
+
+        let path = std::env::temp_dir().join(format!(
+            "aurelia-tab-save-{}-{}.aur",
+            std::process::id(),
+            second
+        ));
+        state.save_project_to(&path).expect("save the active tab");
+        let _ = std::fs::remove_file(&path);
+        assert!(!state.tab_dirty(second).unwrap(), "saved tab is clean");
+        assert!(
+            state.tab_dirty(first).unwrap(),
+            "the other tab's dirty marker must not move"
+        );
+    }
+
+    #[test]
+    fn close_scopes_cover_all_or_the_other_tabs() {
+        let mut state = AppState::new(8, 8);
+        state.mark_editor_dirty();
+        let first = state.active_session_id;
+        let second = state.open_document_in_tab(Document::new(8, 8));
+        state.session.document_path = Some(std::path::PathBuf::from("second.aur"));
+        let third = state.open_document_in_tab(Document::new(8, 8));
+        state.session.document_path = Some(std::path::PathBuf::from("third.aur"));
+
+        assert_eq!(
+            state.close_scope_targets(CloseTabScope::All),
+            vec![first, second, third]
+        );
+        assert_eq!(
+            state.close_scope_targets(CloseTabScope::Others),
+            vec![first, second],
+            "the active tab is kept by Close others"
+        );
+    }
+
+    #[test]
+    fn memory_accounting_covers_every_tab() {
+        let mut state = AppState::new(64, 64);
+        state.mark_editor_dirty();
+        let active = state.active_session_id;
+        let parked = state.open_document_in_tab(Document::new(32, 32));
+        state.session.document_path = Some(std::path::PathBuf::from("parked.aur"));
+        let active_bytes = state.session_bytes(active).expect("active size");
+        let parked_bytes = state.session_bytes(parked).expect("parked size");
+        assert!(active_bytes > 0 && parked_bytes > 0);
+        assert_eq!(
+            state.total_session_bytes(),
+            active_bytes + parked_bytes,
+            "the total is the sum of the sessions"
+        );
+        assert!(state.tab_infos().iter().all(|tab| tab.memory_bytes > 0));
+        assert_eq!(state.session_bytes(9999), None);
+    }
+
+    #[test]
+    #[ignore = "soak: opens several 4K documents; run before a release"]
+    fn multi_document_soak_with_four_k_documents() {
+        let mut state = AppState::new(4, 4);
+        state.mark_editor_dirty();
+        let mut created = Vec::new();
+        for index in 0..3 {
+            let id = state.open_document_in_tab(Document::new(3840, 2160));
+            if id != state.active_session_id {
+                // The cap/refusal path never returns a new id, so a mismatch would surface here.
+                created.push(id);
+            }
+            state.session.document_path =
+                Some(std::path::PathBuf::from(format!("soak-{index}.aur")));
+            state.session.document.add_layer(Some("Soak Layer".into()));
+            state.mark_editor_dirty();
+        }
+        assert_eq!(state.tab_order.len(), 4);
+        for id in &created {
+            assert!(state.switch_to_tab(*id));
+            assert!(state.session.document.width >= 3840);
+        }
+        assert!(state.total_session_bytes() > 0);
+        for id in state.tab_order.clone() {
+            assert!(state.close_tab(id));
+        }
+        assert_eq!(state.tab_order.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod recovery_multi_tab_tests {
+    use super::{AppState, AUTOSAVE_ENV_LOCK};
+    use aurelia_core::document::Document;
+
+    #[test]
+    fn recovery_opens_one_tab_per_snapshot() {
+        let _guard = AUTOSAVE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory =
+            std::env::temp_dir().join(format!("aurelia-recovery-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        super::set_test_autosave_dir(Some(directory.clone()));
+
+        let mut source = AppState::new(8, 8);
+        source.autosave_interval_secs = 0;
+        source.mark_editor_dirty();
+        let second = source.open_document_in_tab(Document::new(16, 16));
+        source.session.document_path = Some(std::path::PathBuf::from("second.aur"));
+        source.mark_editor_dirty();
+        assert_eq!(second, source.active_session_id);
+        assert!(source.maybe_autosave());
+        let snapshots = AppState::autosave_snapshots();
+        assert_eq!(snapshots.len(), 2, "one snapshot per dirty tab");
+
+        // Startup recovery: every snapshot becomes its own tab.
+        let mut restarted = AppState::new(8, 8);
+        for snapshot in &snapshots {
+            let document = aurelia_io::load_project_file(snapshot).expect("snapshot loads");
+            restarted.open_document_in_tab(document);
+            restarted.mark_dirty();
+        }
+        assert_eq!(restarted.tab_order.len(), 2);
+        assert!(restarted.tab_infos().iter().all(|tab| tab.dirty));
+
+        super::set_test_autosave_dir(None);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

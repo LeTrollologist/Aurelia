@@ -1,8 +1,7 @@
 # Multi-document tabs: session design
 
 **Status:** Phases 0-3 are implemented (design, single-session refactor, tab strip/lifecycle,
-session-aware autosave/recovery/quit) and ship in v3.20.0. Phase 4 (memory accounting, close-all,
-multi-document soak) remains.
+session-aware autosave/recovery/quit) and ship in v3.20.0; Phase 4 hardening ships in v3.21.0.
 **Scope:** hold more than one open document without changing the AUR format, the renderer, or
 single-document behaviour.
 
@@ -59,8 +58,10 @@ removes its snapshot; startup recovery opens each snapshot in its own tab; quit 
 dirty tab (Save/Discard/Cancel, cancelling aborts the quit); New Canvas opens a tab instead of
 replacing the current one; the strip is capped at 16 tabs.
 
-**Phase 4 - hardening.** Tab memory accounting, close-all, recovered-session tests, multi-document
-soak (several 4K documents), session-isolation regression suite.
+**Phase 4 - hardening (done).** Per-tab estimated memory in the tab tooltip, a total-open-memory
+warning in the strip at 2 GiB, Close other/Close all commands with per-tab Save/Discard/Cancel
+prompts, a recovery test that opens one tab per snapshot, a session-isolation suite, and an ignored
+multi-document soak over 4K documents.
 
 ## Gates for each phase
 

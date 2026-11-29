@@ -1173,6 +1173,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                 let mut switch_to: Option<u64> = None;
                 let mut close: Option<u64> = None;
                 let mut move_tab: Option<(u64, isize)> = None;
+                let mut close_scope: Option<crate::state::CloseTabScope> = None;
                 let infos = state.tab_infos();
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
@@ -1182,14 +1183,20 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         } else {
                             info.title.clone()
                         };
-                        let response = ui.selectable_label(
-                            info.active,
-                            RichText::new(label).size(10.5).color(if info.active {
-                                design::TEXT
-                            } else {
-                                design::TEXT_DIM
-                            }),
-                        );
+                        let response = ui
+                            .selectable_label(
+                                info.active,
+                                RichText::new(label).size(10.5).color(if info.active {
+                                    design::TEXT
+                                } else {
+                                    design::TEXT_DIM
+                                }),
+                            )
+                            .on_hover_text(format!(
+                                "{}\n{:.1} MB",
+                                info.title,
+                                info.memory_bytes as f64 / (1024.0 * 1024.0)
+                            ));
                         if response.clicked() {
                             switch_to = Some(info.id);
                         }
@@ -1209,6 +1216,15 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                 move_tab = Some((info.id, 1));
                                 ui.close_menu();
                             }
+                            ui.separator();
+                            if ui.button("Close other tabs").clicked() {
+                                close_scope = Some(crate::state::CloseTabScope::Others);
+                                ui.close_menu();
+                            }
+                            if ui.button("Close all tabs").clicked() {
+                                close_scope = Some(crate::state::CloseTabScope::All);
+                                ui.close_menu();
+                            }
                         });
                         if ui
                             .small_button("✕")
@@ -1226,7 +1242,21 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     {
                         state.new_tab_with_current_size();
                     }
+                    let total = state.total_session_bytes();
+                    if total >= crate::state::AppState::MEMORY_WARNING_BYTES {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ {:.1} GB open",
+                                total as f64 / (1024.0 * 1024.0 * 1024.0)
+                            ))
+                            .size(9.5)
+                            .color(Color32::from_rgb(224, 150, 92)),
+                        );
+                    }
                 });
+                if let Some(scope) = close_scope {
+                    state.pending_close_scope = Some(scope);
+                }
                 if let Some(id) = switch_to {
                     state.switch_to_tab(id);
                 }

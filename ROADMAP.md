@@ -72,17 +72,17 @@ blocks and out-of-canvas layers. UI import is read-only and forces an unsaved do
 cannot overwrite the PSD. Real-file fixtures include three supported files and six
 expected-rejection files; the latter assert `Unsupported` and are not counted as passing imports.
 
-## In progress — multi-document tabs
+## Shipped — v3.20.0/v3.21.0: multi-document tabs
 
-**Status:** Phases 0-3 ship in v3.20.0 (design in `docs/multi-document.md`; `DocumentSession`;
-tab strip with new/activate/close/reorder, per-tab undo, viewport, autosave and recovery, per-tab
-quit prompts, 16-tab cap; 463 tests green). Phase 4 remains: tab memory accounting, close-all,
-multi-document soak.
+**Status:** Phases 0-4 ship in v3.20.0/v3.21.0 (design in `docs/multi-document.md`;
+`DocumentSession`; tab strip with new/activate/close/reorder, per-tab undo, viewport, autosave and
+recovery, per-tab quit prompts, 16-tab cap; memory tooltip and 2 GiB warning; Close other/Close all;
+467 tests green plus an ignored 4K multi-document soak).
 
 ## Next — queued in order
 
-1. **Tabs Phase 4 (hardening).** Tab memory accounting, close-all, recovered-session tests and a
-   multi-document soak with several 4K documents.
+1. **Tab drag-and-drop reorder.** The remaining tab-strip limitation; right-click Move left/right
+   works today.
 2. **Text polish.** Caret/IME and the remaining move-vs-resize details; small, no serialization
    impact.
 3. **Video export proposal.** MP4/WebM needs an encoder and licensing decision before code.
