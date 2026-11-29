@@ -74,15 +74,17 @@ expected-rejection files; the latter assert `Unsupported` and are not counted as
 
 ## In progress — multi-document tabs
 
-**Status:** Phase 0/1 done (design in `docs/multi-document.md`, `DocumentSession` with one
-session, behaviour unchanged, 454 tests green). Phase 2 adds the tab strip and lifecycle; Phase 3
-moves autosave/recovery/dialogs onto sessions; Phase 4 hardens tab limits and memory.
+**Status:** Phases 0-3 ship in v3.20.0 (design in `docs/multi-document.md`; `DocumentSession`;
+tab strip with new/activate/close/reorder, per-tab undo, viewport, autosave and recovery, per-tab
+quit prompts, 16-tab cap; 463 tests green). Phase 4 remains: tab memory accounting, close-all,
+multi-document soak.
 
 ## Next — queued in order
 
-1. **Tab UI (Phase 2).** Tab strip, activate/close/reorder, per-tab viewport and undo.
+1. **Tabs Phase 4 (hardening).** Tab memory accounting, close-all, recovered-session tests and a
+   multi-document soak with several 4K documents.
 2. **Text polish.** Caret/IME and the remaining move-vs-resize details; small, no serialization
-   impact, bundled after Phase 2.
+   impact.
 3. **Video export proposal.** MP4/WebM needs an encoder and licensing decision before code.
 
 ---

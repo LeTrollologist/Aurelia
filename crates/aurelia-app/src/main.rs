@@ -1608,9 +1608,11 @@ unsafe extern "system" fn window_proc_impl(
 
     match msg {
         WM_CLOSE => {
-            // Guard unsaved work: Save / Discard / Cancel before the window dies.
-            if app.state.is_dirty() {
-                let text = to_wide("This artwork has unsaved changes.\n\nSave before closing?");
+            // Guard unsaved work per tab: Save / Discard / Cancel before the window dies.
+            for (id, title) in app.state.dirty_tab_summaries() {
+                let text = to_wide(&format!(
+                    "'{title}' has unsaved changes.\n\nSave before closing?"
+                ));
                 let caption = to_wide("Aurelia");
                 let answer = MessageBoxW(
                     hwnd,
@@ -1620,9 +1622,12 @@ unsafe extern "system" fn window_proc_impl(
                 );
 
                 match answer {
-                    2 => return 0, // Cancel
+                    2 => return 0, // Cancel aborts the whole quit
                     6 => {
-                        // Yes: quick-save when a path is known, otherwise prompt for one.
+                        // Yes: make the tab active, then quick-save or prompt for a path.
+                        if !app.state.switch_to_tab(id) && app.state.active_session_id != id {
+                            return 0;
+                        }
                         let saved = if app.state.session.document_path.is_some() {
                             app.state.quick_save()
                         } else if let Some(path) = aurelia_ui::save_project_dialog() {
@@ -1634,7 +1639,7 @@ unsafe extern "system" fn window_proc_impl(
                             return 0; // cancel dialog or write failure: keep the window open
                         }
                     }
-                    _ => {} // No: discard changes
+                    _ => {} // No: discard this tab's changes
                 }
             }
             app.state.save_preferences();
@@ -3542,10 +3547,6 @@ unsafe extern "system" fn window_proc_impl(
             if let Some(action) = app.state.pending_file_action.take() {
                 match action {
                     PendingFileAction::NewCanvas(spec) => {
-                        if !confirm_discard_unsaved(hwnd, &mut app.state) {
-                            app.state.set_status("New canvas cancelled");
-                            return 0;
-                        }
                         let mut doc = aurelia_core::document::Document::new_with_format(
                             spec.width,
                             spec.height,
@@ -3564,11 +3565,9 @@ unsafe extern "system" fn window_proc_impl(
                                 doc.background_value = 13;
                             }
                         }
-                        app.state.session.document = doc;
-                    app.state.sync_editor_from_document();
+                        app.state.open_document_in_tab(doc);
+                        app.state.sync_editor_from_document();
                         app.state.mark_canvas_dirty();
-                        app.state.session.history.clear();
-                        app.state.selection = None;
                         app.state.session.document_path = None;
                         app.state.mark_saved();
                         app.state.reset_view_centered(app.win_w as f32, app.win_h as f32);
@@ -3604,14 +3603,9 @@ unsafe extern "system" fn window_proc_impl(
                     }
                     PendingFileAction::OpenProject => {
                         if let Some(path) = aurelia_ui::open_project_dialog() {
-                            if confirm_discard_unsaved(hwnd, &mut app.state) {
-                                open_project_into(
-                                    &mut app.state,
-                                    &path,
-                                    app.win_w,
-                                    app.win_h,
-                                );
-                            }
+                            // Opening is non-destructive now: the current artwork stays in its
+                            // tab, so there is nothing to discard.
+                            open_project_into(&mut app.state, &path, app.win_w, app.win_h);
                         }
                     }
                     PendingFileAction::ExportPng => {
@@ -3935,6 +3929,15 @@ unsafe fn confirm_discard_tab(hwnd: HWND, state: &AppState, id: u64) -> bool {
 /// Loads a project or PSD into a tab, applying the same rules everywhere: PSDs are read-only and
 /// open as unsaved documents, everything else keeps its path.
 fn open_project_into(state: &mut AppState, path: &std::path::Path, win_w: usize, win_h: usize) {
+    // Re-opening an already-open project focuses its tab instead of loading a duplicate.
+    if let Some(id) = state.tab_id_for_path(path) {
+        if state.switch_to_tab(id) {
+            state.set_status(format!("Focused open tab: {}", path.display()));
+        } else {
+            state.set_status(format!("Already open: {}", path.display()));
+        }
+        return;
+    }
     match load_project_file(path) {
         Ok(doc) => {
             state.open_document_in_tab(doc);
@@ -4286,25 +4289,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         };
         if answer == 6 {
-            let mut recovered = false;
+            let mut recovered = 0;
             for recovery_path in &snapshots {
                 match load_project_file(recovery_path) {
                     Ok(doc) => {
-                        app_state = AppState::from_document(doc);
-                        app_state.load_preferences();
-                        app_state.load_style_presets();
+                        app_state.open_document_in_tab(doc);
                         app_state.mark_dirty();
-                        app_state
-                            .set_status("Recovered autosave snapshot - use Save As to keep it");
-                        recovered = true;
-                        break;
+                        recovered += 1;
                     }
                     Err(error) => {
                         eprintln!("Failed to restore autosave snapshot: {error}");
                     }
                 }
             }
-            if recovered {
+            if recovered > 0 {
+                app_state.set_status(format!(
+                    "Recovered {recovered} autosave snapshot(s) - use Save As to keep them"
+                ));
                 for recovery_path in &snapshots {
                     let _ = std::fs::remove_file(recovery_path);
                 }

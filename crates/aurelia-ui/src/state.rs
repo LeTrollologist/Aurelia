@@ -3445,6 +3445,10 @@ impl AppState {
 
     /// `%LOCALAPPDATA%\Aurelia\autosave` (temp dir fallback).
     pub fn autosave_dir() -> PathBuf {
+        // An override keeps tests and portable installs off the real profile.
+        if let Some(dir) = std::env::var_os("AURELIA_AUTOSAVE_DIR") {
+            return PathBuf::from(dir);
+        }
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
@@ -3458,20 +3462,40 @@ impl AppState {
     /// is FNV-1a over the lowercased full path, which is stable across runs and case-insensitive
     /// on Windows.
     pub fn autosave_path(&self) -> PathBuf {
-        let tag = match &self.session.document_path {
-            Some(path) => autosave_tag(path),
-            None => autosave_tag(Path::new("untitled")),
-        };
-        Self::autosave_dir().join(format!("{}-{tag}-autosave.aur", self.autosave_stem()))
+        Self::session_autosave_path(&self.session)
     }
 
-    fn autosave_stem(&self) -> String {
-        self.session
+    fn session_autosave_stem(session: &DocumentSession) -> String {
+        session
             .document_path
             .as_ref()
             .and_then(|path| path.file_stem())
             .map(|stem| stem.to_string_lossy().to_lowercase())
             .unwrap_or_else(|| "untitled".to_string())
+    }
+
+    fn session_autosave_path(session: &DocumentSession) -> PathBuf {
+        let tag = match &session.document_path {
+            Some(path) => autosave_tag(path),
+            None => autosave_tag(Path::new("untitled")),
+        };
+        Self::autosave_dir().join(format!(
+            "{}-{tag}-autosave.aur",
+            Self::session_autosave_stem(session)
+        ))
+    }
+
+    fn remove_session_autosave(session: &DocumentSession) {
+        let path = Self::session_autosave_path(session);
+        let _ = std::fs::remove_file(&path);
+        // v3.9 and earlier named snapshots `<stem>-autosave.aur`; remove that too.
+        if let Some(parent) = path.parent() {
+            let legacy = parent.join(format!(
+                "{}-autosave.aur",
+                Self::session_autosave_stem(session)
+            ));
+            let _ = std::fs::remove_file(legacy);
+        }
     }
 
     /// Recovery snapshots on disk, newest first.
@@ -3482,25 +3506,50 @@ impl AppState {
         snapshots_in(&Self::autosave_dir())
     }
 
-    /// Writes a recovery snapshot if the interval elapsed and there are unsaved edits.
+    /// Writes a recovery snapshot for every dirty tab when the interval has elapsed.
     pub fn maybe_autosave(&mut self) -> bool {
-        if !self.autosave_enabled || !self.is_dirty() {
+        if !self.autosave_enabled {
+            return false;
+        }
+        let any_dirty = Self::session_dirty(&self.session)
+            || self
+                .parked_tabs
+                .iter()
+                .any(|tab| Self::session_dirty(&tab.session));
+        if !any_dirty {
             return false;
         }
         if self.last_autosave.elapsed().as_secs() < self.autosave_interval_secs {
             return false;
         }
         self.last_autosave = Instant::now();
-        let path = self.autosave_path();
-        if let Some(dir) = path.parent() {
-            if std::fs::create_dir_all(dir).is_err() {
-                return false;
+        self.sync_editor_to_document();
+        let mut saved = 0u32;
+        if Self::session_dirty(&self.session) {
+            let path = Self::session_autosave_path(&self.session);
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if aurelia_io::save_project_file(&self.session.document, &path).is_ok() {
+                self.session.autosave_pending = true;
+                saved += 1;
             }
         }
-        self.sync_editor_to_document();
-        if aurelia_io::save_project_file(&self.session.document, &path).is_ok() {
-            self.session.autosave_pending = true;
-            self.set_status(format!("Auto-saved recovery snapshot: {}", path.display()));
+        for tab in &mut self.parked_tabs {
+            if !Self::session_dirty(&tab.session) {
+                continue;
+            }
+            let path = Self::session_autosave_path(&tab.session);
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if aurelia_io::save_project_file(&tab.session.document, &path).is_ok() {
+                tab.session.autosave_pending = true;
+                saved += 1;
+            }
+        }
+        if saved > 0 {
+            self.set_status(format!("Auto-saved {saved} recovery snapshot(s)"));
             true
         } else {
             false
@@ -3509,14 +3558,7 @@ impl AppState {
 
     /// Deletes the recovery snapshot after a successful real save.
     pub fn clear_autosave(&mut self) {
-        let path = self.autosave_path();
-        let _ = std::fs::remove_file(&path);
-        // v3.9 and earlier named snapshots `<stem>-autosave.aur`; remove that too so an upgrade
-        // cannot keep offering a stale recovery file for a document that has just been saved.
-        if let Some(parent) = path.parent() {
-            let legacy = parent.join(format!("{}-autosave.aur", self.autosave_stem()));
-            let _ = std::fs::remove_file(legacy);
-        }
+        Self::remove_session_autosave(&self.session);
         self.session.autosave_pending = false;
     }
     // ─────────────────────────────────────────────────────────────────────
@@ -6824,6 +6866,45 @@ impl AppState {
     }
 
     /// Tab strip data in display order. Cloned, so the caller can mutate the state while drawing.
+    pub const MAX_TABS: usize = 16;
+
+    /// True when `path` is already open in a tab, so opening it can focus that tab instead of
+    /// loading a duplicate.
+    pub fn tab_id_for_path(&self, path: &Path) -> Option<u64> {
+        fn matches(left: &Path, right: &Path) -> bool {
+            let left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+            let right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+            left.to_string_lossy()
+                .eq_ignore_ascii_case(&right.to_string_lossy())
+        }
+        if self
+            .session
+            .document_path
+            .as_ref()
+            .is_some_and(|open| matches(open, path))
+        {
+            return Some(self.active_session_id);
+        }
+        self.parked_tabs
+            .iter()
+            .find(|tab| {
+                tab.session
+                    .document_path
+                    .as_ref()
+                    .is_some_and(|open| matches(open, path))
+            })
+            .map(|tab| tab.id)
+    }
+
+    /// Dirty tabs in display order, used by the quit path to prompt once per tab.
+    pub fn dirty_tab_summaries(&self) -> Vec<(u64, String)> {
+        self.tab_infos()
+            .into_iter()
+            .filter(|tab| tab.dirty)
+            .map(|tab| (tab.id, tab.title))
+            .collect()
+    }
+
     pub fn tab_infos(&self) -> Vec<TabInfo> {
         self.tab_order
             .iter()
@@ -6880,6 +6961,8 @@ impl AppState {
     fn settle_active_session(&mut self) {
         self.finish_layer_style_edit();
         self.commit_layer_property_edit();
+        // Keep the UI-only guide/ruler layout with the session that is being parked.
+        self.sync_editor_to_document();
     }
 
     /// Makes `id` the active tab. Returns false when it is already active or unknown.
@@ -6915,6 +6998,13 @@ impl AppState {
             self.session = DocumentSession::new(document);
             self.selection = None;
             self.sync_editor_from_document();
+            return self.active_session_id;
+        }
+        if self.tab_order.len() >= Self::MAX_TABS {
+            self.set_status(format!(
+                "Tab limit reached ({}); close a tab first",
+                Self::MAX_TABS
+            ));
             return self.active_session_id;
         }
         let id = self.next_session_id;
@@ -6953,6 +7043,7 @@ impl AppState {
         };
         if self.tab_order.len() <= 1 {
             // Keep one tab alive: a fresh untitled document, same tab id and position.
+            Self::remove_session_autosave(&self.session);
             self.session = DocumentSession::new(Document::new(
                 self.session.document.width,
                 self.session.document.height,
@@ -6974,6 +7065,9 @@ impl AppState {
             }
         }
         // The closed tab is now parked (it was active before the switch).
+        if let Some(tab) = self.parked_tabs.iter().find(|tab| tab.id == id) {
+            Self::remove_session_autosave(&tab.session);
+        }
         self.parked_tabs.retain(|tab| tab.id != id);
         self.tab_order.retain(|tab| *tab != id);
         true
@@ -7138,5 +7232,112 @@ mod tab_tests {
             "cannot move above the first tab"
         );
         assert!(!state.move_tab(second, 1), "cannot move past the last tab");
+    }
+}
+
+#[cfg(test)]
+mod autosave_multi_tab_tests {
+    use super::AppState;
+    use aurelia_core::document::Document;
+    use std::sync::Mutex;
+
+    static AUTOSAVE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn snapshots() -> usize {
+        std::fs::read_dir(AppState::autosave_dir())
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with("-autosave.aur")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn autosave_writes_every_dirty_tab_and_closing_removes_its_snapshot() {
+        let _guard = AUTOSAVE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory =
+            std::env::temp_dir().join(format!("aurelia-multi-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        std::env::set_var("AURELIA_AUTOSAVE_DIR", &directory);
+
+        let mut state = AppState::new(8, 8);
+        state.autosave_interval_secs = 0;
+        state.autosave_enabled = true;
+        state.mark_editor_dirty();
+        let first = state.active_session_id;
+        let second = state.open_document_in_tab(Document::new(8, 8));
+        state.session.document_path = Some(std::path::PathBuf::from("second.aur"));
+        state.mark_editor_dirty();
+
+        assert!(state.maybe_autosave(), "both dirty tabs are snapshotted");
+        assert_eq!(snapshots(), 2, "one snapshot per dirty tab");
+
+        assert!(state.close_tab(second));
+        assert_eq!(snapshots(), 1, "closing a tab removes its snapshot");
+        assert!(state.tab_dirty(first).unwrap());
+
+        std::env::remove_var("AURELIA_AUTOSAVE_DIR");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn an_open_path_is_found_for_focusing() {
+        let mut state = AppState::new(8, 8);
+        state.session.document_path = Some(std::path::PathBuf::from("first.aur"));
+        let first = state.active_session_id;
+        state.mark_editor_dirty();
+        let second = state.open_document_in_tab(Document::new(8, 8));
+        state.session.document_path = Some(std::path::PathBuf::from("second.aur"));
+
+        assert_eq!(
+            state.tab_id_for_path(std::path::Path::new("first.aur")),
+            Some(first)
+        );
+        assert_eq!(
+            state.tab_id_for_path(std::path::Path::new("second.aur")),
+            Some(second)
+        );
+        assert_eq!(
+            state.tab_id_for_path(std::path::Path::new("missing.aur")),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod tab_cap_tests {
+    use super::AppState;
+    use aurelia_core::document::Document;
+
+    #[test]
+    fn tab_count_is_capped_at_the_documented_limit() {
+        let mut state = AppState::new(4, 4);
+        // Keep the initial tab, then fill the strip.
+        state.mark_editor_dirty();
+        for index in 1..AppState::MAX_TABS {
+            let id = state.open_document_in_tab(Document::new(4, 4));
+            state.session.document_path =
+                Some(std::path::PathBuf::from(format!("tab-{index}.aur")));
+        }
+        assert_eq!(state.tab_order.len(), AppState::MAX_TABS);
+        let active = state.active_session_id;
+        let refused = state.open_document_in_tab(Document::new(4, 4));
+        assert_eq!(refused, active, "a new tab is not created past the cap");
+        assert_eq!(state.tab_order.len(), AppState::MAX_TABS);
+        assert!(
+            state.status_message.contains("Tab limit"),
+            "the refusal is visible: {}",
+            state.status_message
+        );
     }
 }
