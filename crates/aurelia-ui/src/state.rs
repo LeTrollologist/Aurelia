@@ -39,6 +39,21 @@ pub struct DocumentSession {
     pub editor_dirty: bool,
 }
 
+impl std::fmt::Debug for DocumentSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DocumentSession")
+            .field("path", &self.document_path)
+            .field("size", &(self.document.width, self.document.height))
+            .field("generation", &self.history.generation())
+            .field(
+                "dirty",
+                &(self.history.generation() != self.saved_generation || self.editor_dirty),
+            )
+            .finish()
+    }
+}
+
 impl DocumentSession {
     pub fn new(document: Document) -> Self {
         Self {
@@ -592,8 +607,16 @@ pub struct Guide {
 }
 
 pub struct AppState {
-    /// The open document and its undo/viewport/dirty state.
+    /// The active document and its undo/viewport/dirty state.
     pub session: DocumentSession,
+    /// Tab identity: the active session lives in `session`, inactive ones in `parked_tabs`.
+    pub active_session_id: u64,
+    pub next_session_id: u64,
+    pub parked_tabs: Vec<ParkedTab>,
+    /// Display order of tab ids, including the active tab.
+    pub tab_order: Vec<u64>,
+    /// Set by the tab strip; the host asks about unsaved changes before calling `close_tab`.
+    pub pending_tab_close: Option<u64>,
     pub brush: BrushSettings,
     pub symmetry: SymmetryConfig,
     pub selection: Option<SelectionMask>,
@@ -950,6 +973,11 @@ impl AppState {
 
         Self {
             session: DocumentSession::new(doc),
+            active_session_id: 1,
+            next_session_id: 2,
+            parked_tabs: Vec::new(),
+            tab_order: vec![1],
+            pending_tab_close: None,
             brush: BrushSettings::default(),
             symmetry: SymmetryConfig::default(),
             selection: None,
@@ -6755,5 +6783,360 @@ mod style_preset_rename_tests {
 
         std::env::remove_var("AURELIA_STYLE_PRESETS_PATH");
         let _ = std::fs::remove_dir_all(&directory);
+    }
+}
+
+/// A tab that is not active. The active document lives in `AppState::session`; switching tabs
+/// swaps the two, so every existing document path keeps compiling and no per-field accessor is
+/// needed.
+#[derive(Debug)]
+pub struct ParkedTab {
+    pub id: u64,
+    pub session: DocumentSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabInfo {
+    pub id: u64,
+    pub title: String,
+    pub dirty: bool,
+    pub active: bool,
+}
+
+impl AppState {
+    fn session_title(session: &DocumentSession) -> String {
+        session
+            .document_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Untitled".to_string())
+    }
+
+    fn session_dirty(session: &DocumentSession) -> bool {
+        session.history.generation() != session.saved_generation || session.editor_dirty
+    }
+
+    fn session_pristine_untitled(session: &DocumentSession) -> bool {
+        session.document_path.is_none()
+            && !Self::session_dirty(session)
+            && session.history.generation() == 0
+    }
+
+    /// Tab strip data in display order. Cloned, so the caller can mutate the state while drawing.
+    pub fn tab_infos(&self) -> Vec<TabInfo> {
+        self.tab_order
+            .iter()
+            .filter_map(|id| {
+                if *id == self.active_session_id {
+                    Some(TabInfo {
+                        id: *id,
+                        title: Self::session_title(&self.session),
+                        dirty: Self::session_dirty(&self.session),
+                        active: true,
+                    })
+                } else {
+                    self.parked_tabs
+                        .iter()
+                        .find(|tab| tab.id == *id)
+                        .map(|tab| TabInfo {
+                            id: tab.id,
+                            title: Self::session_title(&tab.session),
+                            dirty: Self::session_dirty(&tab.session),
+                            active: false,
+                        })
+                }
+            })
+            .collect()
+    }
+
+    pub fn tab_dirty(&self, id: u64) -> Option<bool> {
+        if id == self.active_session_id {
+            Some(Self::session_dirty(&self.session))
+        } else {
+            self.parked_tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| Self::session_dirty(&tab.session))
+        }
+    }
+
+    pub fn tab_title(&self, id: u64) -> Option<String> {
+        if id == self.active_session_id {
+            Some(Self::session_title(&self.session))
+        } else {
+            self.parked_tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| Self::session_title(&tab.session))
+        }
+    }
+
+    pub fn active_tab_title(&self) -> String {
+        Self::session_title(&self.session)
+    }
+
+    /// Commits any open gesture before the active session is swapped out.
+    fn settle_active_session(&mut self) {
+        self.finish_layer_style_edit();
+        self.commit_layer_property_edit();
+    }
+
+    /// Makes `id` the active tab. Returns false when it is already active or unknown.
+    pub fn switch_to_tab(&mut self, id: u64) -> bool {
+        if id == self.active_session_id {
+            return false;
+        }
+        let Some(position) = self.parked_tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        self.settle_active_session();
+        let mut incoming = self.parked_tabs.remove(position);
+        std::mem::swap(&mut self.session, &mut incoming.session);
+        self.parked_tabs.push(ParkedTab {
+            id: self.active_session_id,
+            session: incoming.session,
+        });
+        self.active_session_id = id;
+        self.selection = None;
+        self.selection_undo.clear();
+        self.selection_redo.clear();
+        self.selection_pending = false;
+        self.selection_redo_pending = false;
+        self.sync_editor_from_document();
+        true
+    }
+
+    /// Opens a document as a new tab. A pristine untitled tab is reused instead of stacking a
+    /// second empty document on top of it.
+    pub fn open_document_in_tab(&mut self, document: Document) -> u64 {
+        self.settle_active_session();
+        if Self::session_pristine_untitled(&self.session) {
+            self.session = DocumentSession::new(document);
+            self.selection = None;
+            self.sync_editor_from_document();
+            return self.active_session_id;
+        }
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        let mut incoming = DocumentSession::new(document);
+        std::mem::swap(&mut self.session, &mut incoming);
+        self.parked_tabs.push(ParkedTab {
+            id: self.active_session_id,
+            session: incoming,
+        });
+        self.active_session_id = id;
+        self.tab_order.push(id);
+        self.selection = None;
+        self.selection_undo.clear();
+        self.selection_redo.clear();
+        self.selection_pending = false;
+        self.selection_redo_pending = false;
+        self.sync_editor_from_document();
+        id
+    }
+
+    /// Adds a blank document tab at the current canvas size and activates it.
+    pub fn new_tab_with_current_size(&mut self) -> u64 {
+        let (width, height) = (self.session.document.width, self.session.document.height);
+        let id = self.open_document_in_tab(Document::new(width, height));
+        self.set_status("New tab");
+        id
+    }
+
+    /// Closes a tab. The active tab is replaced by its nearest neighbour; closing the last tab
+    /// resets it to a blank document instead of closing the window. The caller is responsible
+    /// for the unsaved-changes prompt.
+    pub fn close_tab(&mut self, id: u64) -> bool {
+        let Some(position) = self.tab_order.iter().position(|tab| *tab == id) else {
+            return false;
+        };
+        if self.tab_order.len() <= 1 {
+            // Keep one tab alive: a fresh untitled document, same tab id and position.
+            self.session = DocumentSession::new(Document::new(
+                self.session.document.width,
+                self.session.document.height,
+            ));
+            self.selection = None;
+            self.selection_undo.clear();
+            self.selection_redo.clear();
+            self.sync_editor_from_document();
+            return true;
+        }
+        if id == self.active_session_id {
+            let neighbour = if position + 1 < self.tab_order.len() {
+                self.tab_order[position + 1]
+            } else {
+                self.tab_order[position - 1]
+            };
+            if !self.switch_to_tab(neighbour) {
+                return false;
+            }
+        }
+        // The closed tab is now parked (it was active before the switch).
+        self.parked_tabs.retain(|tab| tab.id != id);
+        self.tab_order.retain(|tab| *tab != id);
+        true
+    }
+
+    /// Moves a tab one position earlier or later in the strip.
+    pub fn move_tab(&mut self, id: u64, delta: isize) -> bool {
+        let Some(position) = self.tab_order.iter().position(|tab| *tab == id) else {
+            return false;
+        };
+        let target = position as isize + delta;
+        if target < 0 || target >= self.tab_order.len() as isize {
+            return false;
+        }
+        self.tab_order.swap(position, target as usize);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::AppState;
+    use aurelia_core::document::Document;
+
+    #[derive(Debug)]
+    struct Noop;
+
+    impl aurelia_core::history::Command for Noop {
+        fn name(&self) -> &'static str {
+            "Noop"
+        }
+        fn undo(&mut self, _document: &mut Document) {}
+        fn redo(&mut self, _document: &mut Document) {}
+    }
+
+    fn push_noop(state: &mut AppState) {
+        state.session.history.push(Box::new(Noop));
+    }
+
+    /// Opens a document and gives it a path, the way the host does for a project file. Without a
+    /// path a loaded but untouched tab still looks like the initial untitled tab.
+    fn open_named(state: &mut AppState, name: &str) -> u64 {
+        let id = state.open_document_in_tab(Document::new(8, 8));
+        state.session.document_path = Some(std::path::PathBuf::from(name));
+        id
+    }
+
+    #[test]
+    fn switching_tabs_keeps_undo_and_viewport_per_session() {
+        let mut state = AppState::new(16, 16);
+        let first = state.active_session_id;
+        state.session.zoom = 2.0;
+        push_noop(&mut state);
+
+        let second = open_named(&mut state, "second.aur");
+        assert_ne!(first, second);
+        assert_eq!(state.tab_order.len(), 2);
+        assert_eq!(state.session.zoom, 1.0, "the new tab has its own viewport");
+        push_noop(&mut state);
+        let second_generation = state.session.history.generation();
+        assert_eq!(second_generation, 1);
+
+        assert!(state.switch_to_tab(first));
+        assert_eq!(state.session.zoom, 2.0, "the first tab kept its viewport");
+        assert_eq!(state.session.history.generation(), 1);
+        push_noop(&mut state);
+        assert_eq!(state.session.history.generation(), 2);
+
+        assert!(state.switch_to_tab(second));
+        assert_eq!(
+            state.session.history.generation(),
+            second_generation,
+            "editing the first tab did not touch the second"
+        );
+    }
+
+    #[test]
+    fn a_pristine_untitled_tab_is_reused_when_opening_a_document() {
+        let mut state = AppState::new(8, 8);
+        let original = state.active_session_id;
+        let reused = state.open_document_in_tab(Document::new(10, 10));
+        assert_eq!(reused, original);
+        assert_eq!(state.tab_order.len(), 1);
+
+        state.mark_editor_dirty();
+        let opened = state.open_document_in_tab(Document::new(12, 12));
+        assert_ne!(opened, original);
+        assert_eq!(
+            state.tab_order.len(),
+            2,
+            "a dirty document gets its own tab"
+        );
+        assert_eq!(state.tab_infos().len(), 2);
+    }
+
+    #[test]
+    fn closing_the_active_tab_activates_a_neighbour() {
+        let mut state = AppState::new(8, 8);
+        // Treat the initial tab as user work, so opening files stacks tabs instead of reusing it.
+        state.mark_editor_dirty();
+        let first = state.active_session_id;
+        let second = open_named(&mut state, "second.aur");
+        let third = open_named(&mut state, "third.aur");
+        assert_eq!(state.tab_order, vec![first, second, third]);
+        assert!(state.close_tab(third));
+        assert_eq!(
+            state.active_session_id, second,
+            "the neighbour becomes active"
+        );
+        assert_eq!(state.tab_order, vec![first, second]);
+        assert!(state.close_tab(second));
+        assert_eq!(state.active_session_id, first);
+        assert_eq!(state.tab_order, vec![first]);
+    }
+
+    #[test]
+    fn closing_the_last_tab_resets_it_instead_of_leaving_nothing() {
+        let mut state = AppState::new(20, 10);
+        let id = state.active_session_id;
+        push_noop(&mut state);
+        state.mark_editor_dirty();
+        assert!(state.tab_dirty(id).unwrap());
+        assert!(state.close_tab(id));
+        assert_eq!(state.tab_order, vec![id]);
+        assert!(!state.tab_dirty(id).unwrap(), "the fresh document is clean");
+        assert_eq!(state.session.history.generation(), 0);
+        assert_eq!(state.session.document.width, 20, "the canvas size is kept");
+    }
+
+    #[test]
+    fn closing_a_parked_tab_keeps_the_active_one() {
+        let mut state = AppState::new(8, 8);
+        let first = state.active_session_id;
+        state.mark_editor_dirty();
+        let second = open_named(&mut state, "second.aur");
+        assert!(
+            state.tab_dirty(first).unwrap(),
+            "the parked tab stays dirty"
+        );
+        assert!(state.close_tab(first));
+        assert_eq!(state.active_session_id, second);
+        assert_eq!(state.tab_order, vec![second]);
+        assert!(state.tab_infos().iter().all(|tab| tab.active));
+    }
+
+    #[test]
+    fn moving_tabs_changes_only_the_display_order() {
+        let mut state = AppState::new(8, 8);
+        let first = state.active_session_id;
+        state.mark_editor_dirty();
+        let second = open_named(&mut state, "second.aur");
+        state.mark_editor_dirty();
+        let third = open_named(&mut state, "third.aur");
+        assert!(state.move_tab(third, -1));
+        assert_eq!(state.tab_order, vec![first, third, second]);
+        assert_eq!(
+            state.active_session_id, third,
+            "moving does not change selection"
+        );
+        assert!(
+            !state.move_tab(first, -1),
+            "cannot move above the first tab"
+        );
+        assert!(!state.move_tab(second, 1), "cannot move past the last tab");
     }
 }

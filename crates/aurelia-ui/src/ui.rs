@@ -1165,6 +1165,86 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             });
     }
 
+    // ── 1b. DOCUMENT TABS ──
+    if state.show_ui_panels {
+        egui::TopBottomPanel::top("tab_strip")
+            .frame(design::bar_frame(design::INK_PANEL_TOP))
+            .show(ctx, |ui| {
+                let mut switch_to: Option<u64> = None;
+                let mut close: Option<u64> = None;
+                let mut move_tab: Option<(u64, isize)> = None;
+                let infos = state.tab_infos();
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    for info in &infos {
+                        let label = if info.dirty {
+                            format!("● {}", info.title)
+                        } else {
+                            info.title.clone()
+                        };
+                        let response = ui.selectable_label(
+                            info.active,
+                            RichText::new(label).size(10.5).color(if info.active {
+                                design::TEXT
+                            } else {
+                                design::TEXT_DIM
+                            }),
+                        );
+                        if response.clicked() {
+                            switch_to = Some(info.id);
+                        }
+                        if response.middle_clicked() {
+                            close = Some(info.id);
+                        }
+                        response.context_menu(|ui| {
+                            if ui.button("Close tab").clicked() {
+                                close = Some(info.id);
+                                ui.close_menu();
+                            }
+                            if ui.button("Move left").clicked() {
+                                move_tab = Some((info.id, -1));
+                                ui.close_menu();
+                            }
+                            if ui.button("Move right").clicked() {
+                                move_tab = Some((info.id, 1));
+                                ui.close_menu();
+                            }
+                        });
+                        if ui
+                            .small_button("✕")
+                            .on_hover_text("Close tab (Ctrl+W)")
+                            .clicked()
+                        {
+                            close = Some(info.id);
+                        }
+                        ui.add_space(2.0);
+                    }
+                    if ui
+                        .small_button("+")
+                        .on_hover_text("New tab (Ctrl+T)")
+                        .clicked()
+                    {
+                        state.new_tab_with_current_size();
+                    }
+                });
+                if let Some(id) = switch_to {
+                    state.switch_to_tab(id);
+                }
+                if let Some(id) = close {
+                    state.pending_tab_close = Some(id);
+                }
+                if let Some((id, delta)) = move_tab {
+                    state.move_tab(id, delta);
+                }
+                if ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::T)) {
+                    state.new_tab_with_current_size();
+                }
+                if ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::W)) {
+                    state.pending_tab_close = Some(state.active_session_id);
+                }
+            });
+    }
+
     // ── 2. BOTTOM TIMELINE STRIP PANEL ──
     if state.show_ui_panels && state.timeline.is_enabled {
         egui::TopBottomPanel::bottom("animation_timeline_panel")

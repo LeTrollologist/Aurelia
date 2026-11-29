@@ -1,6 +1,6 @@
 # Multi-document tabs: session design
 
-**Status:** Phase 0 (design) and Phase 1 (single-session refactor) implemented; tab UI not yet.
+**Status:** Phase 0 (design), Phase 1 (single-session refactor) and Phase 2 (tab strip and lifecycle) implemented on the `refactor/document-session-phase1` branch; autosave/recovery per tab is Phase 3.
 **Scope:** make the application hold more than one open document without changing the AUR
 format, the renderer, or single-document behaviour.
 
@@ -16,8 +16,11 @@ A `DocumentSession` owns everything whose lifetime is tied to one open document:
 | `document_path` | Save/autosave/recent-file identity. |
 | `saved_generation`, `editor_dirty`, `autosave_pending` | Dirty tracking compares *that* document's history generation with the generation at its last save. |
 
-`AppState` keeps a `session: DocumentSession` (Phase 1) and will keep
-`sessions: Vec<DocumentSession>` plus `active: usize` (Phase 2). Application-wide state stays on
+`AppState` keeps the **active** session in `session: DocumentSession` and the inactive tabs in
+`parked_tabs: Vec<ParkedTab>`, ordered by `tab_order: Vec<u64>`; activating a tab swaps the two
+sessions in place. Keeping the active session as a direct field is deliberate: it preserves the
+thousands of existing document-bound accesses (`state.session.document`, …) without an accessor
+per field or a borrow-checker rewrite, and the swap is O(1). Application-wide state stays on
 `AppState`: tools, brush and presets, clipboard, colour slots, preferences, windows/panels, the
 autosave *policy* (enabled/interval), and the recent-files list.
 
@@ -47,10 +50,12 @@ disjoint field paths.
 `pan`, `zoom`, `document_path`, `saved_generation`, `autosave_pending` and `editor_dirty` into it,
 preserve behaviour. Gate: workspace tests unchanged (454 passing).
 
-**Phase 2 — tab bar and lifecycle.** `sessions: Vec<DocumentSession>`, `active: usize`, tab strip
-with title/dirty dot/close, Ctrl+T new, Ctrl+W close, middle-click close, drag reorder, activate
-by click, per-tab viewport and undo. Open reuses an existing tab when the same path is already
-open (focuses it) instead of a second session.
+**Phase 2 — tab bar and lifecycle (done).** Tab strip with title/dirty dot/close, new-tab button,
+Ctrl+T / Ctrl+W, middle-click close, right-click move left/right, per-tab viewport and undo. A
+pristine untitled tab is reused when a document is opened into it; a dirty one gets a new tab.
+Closing a dirty tab asks the host for confirmation. Closing the last tab resets it to a blank
+document rather than closing the window. Not yet: opening an already-open path focuses its tab
+(Phase 3).
 
 **Phase 3 — persistence and dialogs.** Autosave, recovery, save-as, recents and the title bar
 follow the active session; closing a tab clears its pending autosave; quit iterates sessions.

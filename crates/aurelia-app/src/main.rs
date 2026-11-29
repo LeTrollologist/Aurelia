@@ -3527,6 +3527,17 @@ unsafe extern "system" fn window_proc_impl(
                 }
             }
 
+            // 8c. Close a tab requested by the strip. Dirty tabs need the host's prompt.
+            if let Some(id) = app.state.pending_tab_close.take() {
+                if confirm_discard_tab(hwnd, &app.state, id) {
+                    if app.state.close_tab(id) {
+                        app.state.set_status("Closed tab");
+                    }
+                } else {
+                    app.state.set_status("Tab close cancelled");
+                }
+            }
+
             // 9. Handle pending file actions SAFELY OUTSIDE OF EGUI FRAME
             if let Some(action) = app.state.pending_file_action.take() {
                 match action {
@@ -3901,16 +3912,34 @@ unsafe fn confirm_discard_unsaved(hwnd: HWND, state: &mut AppState) -> bool {
     ) == 6
 }
 
-/// Loads a project or PSD into the running session, applying the same rules everywhere:
-/// PSDs are read-only and open as unsaved documents, everything else keeps its path.
+/// Unsaved-changes guard for closing one tab (the active document guard is separate).
+unsafe fn confirm_discard_tab(hwnd: HWND, state: &AppState, id: u64) -> bool {
+    if !state.tab_dirty(id).unwrap_or(false) {
+        return true;
+    }
+    let title = state
+        .tab_title(id)
+        .unwrap_or_else(|| "Untitled".to_string());
+    let text = to_wide(&format!(
+        "'{title}' has unsaved changes.\n\nDiscard them and close the tab?"
+    ));
+    let caption = to_wide("Aurelia");
+    MessageBoxW(
+        hwnd,
+        text.as_ptr(),
+        caption.as_ptr(),
+        0x0000_0004 | 0x0000_0030,
+    ) == 6
+}
+
+/// Loads a project or PSD into a tab, applying the same rules everywhere: PSDs are read-only and
+/// open as unsaved documents, everything else keeps its path.
 fn open_project_into(state: &mut AppState, path: &std::path::Path, win_w: usize, win_h: usize) {
     match load_project_file(path) {
         Ok(doc) => {
-            state.session.document = doc;
+            state.open_document_in_tab(doc);
             state.sync_editor_from_document();
             state.mark_canvas_dirty();
-            state.session.history.clear();
-            state.selection = None;
             if is_psd_path(path) {
                 state.session.document_path = None;
                 state.mark_dirty();
