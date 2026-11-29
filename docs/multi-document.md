@@ -48,7 +48,7 @@ autosave *policy* (enabled/interval), and the recent-files list.
 preserve behaviour. Gate: workspace tests unchanged (454 passing).
 
 **Phase 2 - tab bar and lifecycle (done).** Tab strip with title/dirty dot/close, new-tab button,
-Ctrl+T / Ctrl+W, middle-click close, right-click move left/right, per-tab viewport and undo. A
+Ctrl+T / Ctrl+W, middle-click close, drag-and-drop reorder (with right-click Move left/right as the keyboard-free alternative), per-tab viewport and undo. A
 pristine untitled tab is reused when a document is opened into it; a dirty one gets a new tab.
 Closing a dirty tab asks the host for confirmation. Closing the last tab resets it to a blank
 document rather than closing the window. Re-opening an already-open path focuses its tab.

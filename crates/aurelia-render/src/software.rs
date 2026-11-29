@@ -378,7 +378,7 @@ impl SoftwareRenderer {
 
                 // 1. If Tracing as Underlay: blend reference onto base first
                 if let Some((rr, rg, rb, ra)) = ref_px {
-                    if tracing.map_or(false, |t| t.is_underlay) && ra > 0 {
+                    if tracing.is_some_and(|t| t.is_underlay) && ra > 0 {
                         let a_u = ra as u32;
                         let inv_a = 255 - a_u;
                         base_r = ((base_r as u32 * inv_a + rr as u32 * a_u) / 255) as u8;
@@ -438,7 +438,7 @@ impl SoftwareRenderer {
 
                 // 5. If Tracing as Ghost Overlay: blend reference on top
                 let (final_r, final_g, final_b) = if let Some((rr, rg, rb, ra)) = ref_px {
-                    if tracing.map_or(false, |t| !t.is_underlay) && ra > 0 {
+                    if tracing.is_some_and(|t| !t.is_underlay) && ra > 0 {
                         let a_u = ra as u32;
                         let inv_a = 255 - a_u;
                         let r = ((curr_r as u32 * inv_a + rr as u32 * a_u) / 255) as u8;
@@ -745,7 +745,7 @@ impl SoftwareRenderer {
                         channel8_to_10((a as f32 * opacity).clamp(0.0, 255.0) as u8)
                     })
                     .unwrap_or(0);
-                if tracing.map_or(false, |t| t.is_underlay) {
+                if tracing.is_some_and(|t| t.is_underlay) {
                     if let Some(color) = trace_color {
                         base = blend10(base, color, trace_alpha);
                     }
@@ -787,7 +787,7 @@ impl SoftwareRenderer {
                         }
                     }
                 }
-                if tracing.map_or(false, |t| !t.is_underlay) {
+                if tracing.is_some_and(|t| !t.is_underlay) {
                     if let Some(color) = trace_color {
                         out = blend10(out, color, trace_alpha);
                     }

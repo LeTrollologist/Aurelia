@@ -1175,6 +1175,10 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                 let mut move_tab: Option<(u64, isize)> = None;
                 let mut close_scope: Option<crate::state::CloseTabScope> = None;
                 let infos = state.tab_infos();
+                let mut tab_rects: Vec<(u64, egui::Rect)> = Vec::new();
+                let mut dragged_source: Option<u64> = None;
+                let mut dropped_source: Option<u64> = None;
+                let mut drag_move: Option<(u64, usize)> = None;
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
                     for info in &infos {
@@ -1183,20 +1187,42 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         } else {
                             info.title.clone()
                         };
-                        let response = ui
-                            .selectable_label(
-                                info.active,
-                                RichText::new(label).size(10.5).color(if info.active {
-                                    design::TEXT
-                                } else {
-                                    design::TEXT_DIM
-                                }),
-                            )
-                            .on_hover_text(format!(
-                                "{}\n{:.1} MB",
-                                info.title,
-                                info.memory_bytes as f64 / (1024.0 * 1024.0)
-                            ));
+                        let color = if info.active {
+                            design::TEXT
+                        } else {
+                            design::TEXT_DIM
+                        };
+                        let font = egui::FontId::proportional(10.5);
+                        let galley =
+                            ui.fonts(|fonts| fonts.layout_no_wrap(label.clone(), font, color));
+                        let size = egui::vec2(galley.size().x + 14.0, 20.0);
+                        let (rect, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        if info.active {
+                            ui.painter()
+                                .rect_filled(rect, 2.0, Color32::from_rgb(46, 38, 24));
+                        } else if response.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, 2.0, Color32::from_rgb(30, 25, 17));
+                        }
+                        ui.painter().galley(
+                            rect.left_top()
+                                + egui::vec2(7.0, (rect.height() - galley.size().y) * 0.5),
+                            galley,
+                            color,
+                        );
+                        let response = response.on_hover_text(format!(
+                            "{}\n{:.1} MB\nDrag to reorder",
+                            info.title,
+                            info.memory_bytes as f64 / (1024.0 * 1024.0)
+                        ));
+                        if response.drag_started() || response.dragged() {
+                            dragged_source = Some(info.id);
+                        }
+                        if response.drag_stopped() {
+                            dropped_source = Some(info.id);
+                        }
+                        tab_rects.push((info.id, rect));
                         if response.clicked() {
                             switch_to = Some(info.id);
                         }
@@ -1235,6 +1261,34 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         }
                         ui.add_space(2.0);
                     }
+                    // Drag feedback and drop target: a gold rule at the tab under the pointer.
+                    let pointer = ui.input(|input| input.pointer.interact_pos());
+                    if let (Some(_dragged), Some(pointer)) = (dragged_source, pointer) {
+                        if let Some((index, (_, rect))) = tab_rects
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (_, rect))| rect.contains(pointer))
+                        {
+                            let x = if index == 0 {
+                                rect.left()
+                            } else {
+                                rect.center().x
+                            };
+                            ui.painter().line_segment(
+                                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                                egui::Stroke::new(2.0, design::GOLD),
+                            );
+                        }
+                    }
+                    if let (Some(source), Some(pointer)) = (dropped_source, pointer) {
+                        if let Some((target, _)) = tab_rects
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (_, rect))| rect.contains(pointer))
+                        {
+                            drag_move = Some((source, target));
+                        }
+                    }
                     if ui
                         .small_button("+")
                         .on_hover_text("New tab (Ctrl+T)")
@@ -1254,6 +1308,9 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         );
                     }
                 });
+                if let Some((id, target)) = drag_move {
+                    state.move_tab_to(id, target);
+                }
                 if let Some(scope) = close_scope {
                     state.pending_close_scope = Some(scope);
                 }

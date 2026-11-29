@@ -81,11 +81,9 @@ recovery, per-tab quit prompts, 16-tab cap; memory tooltip and 2 GiB warning; Cl
 
 ## Next — queued in order
 
-1. **Tab drag-and-drop reorder.** The remaining tab-strip limitation; right-click Move left/right
-   works today.
-2. **Text polish.** Caret/IME and the remaining move-vs-resize details; small, no serialization
+1. **Text polish.** Caret/IME and the remaining move-vs-resize details; small, no serialization
    impact.
-3. **Video export proposal.** MP4/WebM needs an encoder and licensing decision before code.
+2. **Video export proposal.** MP4/WebM needs an encoder and licensing decision before code.
 
 ---
 

@@ -7131,6 +7131,19 @@ impl AppState {
         self.tab_order.swap(position, target as usize);
         true
     }
+
+    /// Moves `id` to an absolute position in the strip (drag-and-drop).
+    pub fn move_tab_to(&mut self, id: u64, target: usize) -> bool {
+        let Some(position) = self.tab_order.iter().position(|tab| *tab == id) else {
+            return false;
+        };
+        if target >= self.tab_order.len() || position == target {
+            return false;
+        }
+        let id = self.tab_order.remove(position);
+        self.tab_order.insert(target, id);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -7563,5 +7576,46 @@ mod recovery_multi_tab_tests {
 
         super::set_test_autosave_dir(None);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+}
+
+#[cfg(test)]
+mod tab_drag_tests {
+    use super::AppState;
+    use aurelia_core::document::Document;
+
+    #[test]
+    fn move_tab_to_reorders_by_absolute_position() {
+        let mut state = AppState::new(4, 4);
+        state.mark_editor_dirty();
+        let first = state.active_session_id;
+        let mut ids = vec![first];
+        for index in 0..2 {
+            let id = state.open_document_in_tab(Document::new(4, 4));
+            state.session.document_path =
+                Some(std::path::PathBuf::from(format!("drag-{index}.aur")));
+            ids.push(id);
+        }
+        assert_eq!(state.tab_order, ids);
+
+        assert!(state.move_tab_to(first, 2));
+        assert_eq!(state.tab_order, vec![ids[1], ids[2], first]);
+        assert_eq!(
+            state.active_session_id, ids[2],
+            "reordering keeps the selection"
+        );
+
+        assert!(state.move_tab_to(ids[2], 0));
+        assert_eq!(state.tab_order, vec![ids[2], ids[1], first]);
+
+        assert!(
+            !state.move_tab_to(ids[2], 0),
+            "already at the target position"
+        );
+        assert!(
+            !state.move_tab_to(ids[2], 9),
+            "out-of-range target is rejected"
+        );
+        assert!(!state.move_tab_to(9999, 0), "unknown id is rejected");
     }
 }

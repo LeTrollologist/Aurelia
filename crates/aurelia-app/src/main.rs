@@ -1360,7 +1360,7 @@ impl AureliaDesktopApp {
             .state
             .selection
             .as_ref()
-            .map_or(false, |s| s.has_selection())
+            .is_some_and(|s| s.has_selection())
             && !self.state.transform_session.is_active
             && self.state.show_ui_panels
         {
