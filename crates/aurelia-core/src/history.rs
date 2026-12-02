@@ -1713,3 +1713,38 @@ impl Command for LayerPropertiesCommand {
         }
     }
 }
+
+/// One text-edit gesture: the rasterized pixels and the editable configuration, so undo restores
+/// both the rendered glyphs and the text the user can edit again.
+#[derive(Debug)]
+pub struct TextLayerCommand {
+    pub layer_id: u64,
+    pub pixels_before: Vec<u8>,
+    pub pixels_after: Vec<u8>,
+    pub text_before: Option<crate::layer::TextLayerConfig>,
+    pub text_after: Option<crate::layer::TextLayerConfig>,
+}
+
+impl Command for TextLayerCommand {
+    fn name(&self) -> &'static str {
+        "Text Edit"
+    }
+
+    fn cost(&self) -> usize {
+        self.pixels_before.len().max(self.pixels_after.len())
+    }
+
+    fn undo(&mut self, doc: &mut Document) {
+        if let Some(layer) = doc.get_layer_mut(self.layer_id) {
+            layer.text = self.text_before.clone();
+            layer.write_storage_bytes(0, &self.pixels_before);
+        }
+    }
+
+    fn redo(&mut self, doc: &mut Document) {
+        if let Some(layer) = doc.get_layer_mut(self.layer_id) {
+            layer.text = self.text_after.clone();
+            layer.write_storage_bytes(0, &self.pixels_after);
+        }
+    }
+}

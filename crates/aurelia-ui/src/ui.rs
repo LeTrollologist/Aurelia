@@ -5638,6 +5638,21 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
             // Interactive On-Canvas Editable Text Box Frame
             let on_canvas_w = (screen_rect.width() - 4.0).max(60.0);
             let on_canvas_h = (screen_rect.height() - 4.0).max(22.0);
+            // Esc commits, Ctrl+Enter commits, and Enter commits point text (box text keeps
+            // Enter as a line break; Shift+Enter always inserts one).
+            let point_text = config.box_w <= 0.0;
+            let commit_gesture = ctx.input(|input| {
+                input.key_pressed(egui::Key::Escape)
+                    || (input.modifiers.ctrl && input.key_pressed(egui::Key::Enter))
+                    || (point_text
+                        && !input.modifiers.shift
+                        && !input.modifiers.ctrl
+                        && input.key_pressed(egui::Key::Enter))
+            });
+            if commit_gesture {
+                state.commit_active_text();
+                state.set_status("Text committed");
+            }
 
             egui::Area::new("on_canvas_text_edit_area".into())
                 .fixed_pos(screen_rect.min + egui::vec2(2.0, 2.0))
@@ -5658,7 +5673,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                 .desired_width(on_canvas_w)
                                 .desired_rows(1)
                                 .hint_text("Type text here...");
-                            if ui.add(text_edit).changed() {
+                            if !commit_gesture && ui.add(text_edit).changed() {
                                 state.sync_active_text_layer();
                             }
                         });

@@ -103,6 +103,15 @@ pub struct StyleEditSession {
     pub before: aurelia_core::layer_style::LayerStyles,
 }
 
+/// One text gesture (typing, font/size changes, move or resize): the pixels and the editable
+/// configuration at the start, so undo restores both.
+#[derive(Debug, Clone)]
+pub struct TextEditSession {
+    pub layer_id: u64,
+    pub pixels_before: Vec<u8>,
+    pub text_before: Option<aurelia_core::layer::TextLayerConfig>,
+}
+
 /// Human label for a storage format, used in copy/paste status messages.
 fn format_label(format: PixelFormat) -> &'static str {
     match format {
@@ -798,6 +807,8 @@ pub struct AppState {
     pub clipboard_sync_pending: bool,
     /// Open style-edit gesture; see `begin_layer_style_edit`.
     pub style_edit: Option<StyleEditSession>,
+    /// Open text-edit gesture (typing, style change, move or resize).
+    pub text_edit: Option<TextEditSession>,
     pub show_discord_presence_dialog: bool,
     // ── Custom window chrome ──
     pub window_action: Option<WindowAction>,
@@ -1114,6 +1125,7 @@ impl AppState {
             clipboard: None,
             clipboard_sync_pending: false,
             style_edit: None,
+            text_edit: None,
             show_discord_presence_dialog: false,
             window_action: None,
             is_maximized: false,
@@ -1274,6 +1286,7 @@ impl AppState {
                 );
             }
         }
+        self.begin_text_edit(id);
     }
 
     pub fn create_text_layer_at(
@@ -1321,20 +1334,92 @@ impl AppState {
     /// Clicking away from a text box must not leave a blank layer behind (Photoshop and GIMP
     /// both drop an empty type layer on commit), and it must not stack a new empty layer on
     /// top of the one being edited.
-    pub fn commit_active_text(&mut self) {
-        let Some(id) = self.active_text_layer_id.take() else {
+    /// Starts (or switches) a text-edit gesture. Called when a text layer is selected, created or
+    /// typed into; `finish_text_edit` records the whole gesture as one undo step.
+    pub fn begin_text_edit(&mut self, id: aurelia_core::layer::LayerId) {
+        if self
+            .text_edit
+            .as_ref()
+            .is_some_and(|session| session.layer_id == id)
+        {
+            return;
+        }
+        self.finish_text_edit();
+        let Some(layer) = self.session.document.get_layer(id) else {
             return;
         };
-        let empty = self
+        self.text_edit = Some(TextEditSession {
+            layer_id: id,
+            pixels_before: layer.storage_bytes(),
+            text_before: layer.text.clone(),
+        });
+    }
+
+    /// Commits the open text gesture as one undo step. A gesture that changed nothing records
+    /// nothing.
+    pub fn finish_text_edit(&mut self) {
+        let Some(session) = self.text_edit.take() else {
+            return;
+        };
+        let Some(layer) = self.session.document.get_layer(session.layer_id) else {
+            return;
+        };
+        let pixels_after = layer.storage_bytes();
+        let text_after = layer.text.clone();
+        if pixels_after == session.pixels_before && text_after == session.text_before {
+            return;
+        }
+        self.session
+            .history
+            .push(Box::new(aurelia_core::history::TextLayerCommand {
+                layer_id: session.layer_id,
+                pixels_before: session.pixels_before,
+                pixels_after,
+                text_before: session.text_before,
+                text_after,
+            }));
+    }
+
+    pub fn commit_active_text(&mut self) {
+        let Some(id) = self.active_text_layer_id else {
+            return;
+        };
+        // Only fold content into the layer when this commit closes a real gesture. Syncing
+        // unconditionally would auto-open a new session and push a second, identical step.
+        let had_session = self
+            .text_edit
+            .as_ref()
+            .is_some_and(|session| session.layer_id == id);
+        if had_session {
+            self.sync_active_text_layer();
+        }
+        let content_empty = self
             .session
             .document
             .get_layer(id)
             .and_then(|layer| layer.text.as_ref())
             .map(|config| config.content.trim().is_empty())
             .unwrap_or(false);
-        if empty {
+        let before_had_content = self
+            .text_edit
+            .as_ref()
+            .filter(|session| session.layer_id == id)
+            .and_then(|session| session.text_before.as_ref())
+            .map(|config| !config.content.trim().is_empty())
+            .unwrap_or(false);
+        if content_empty && !before_had_content {
+            // A type layer that never had text is dropped on commit, as before.
+            self.text_edit = None;
+            self.active_text_layer_id = None;
             let _ = self.session.document.delete_layer(id);
+            self.mark_canvas_dirty();
+            return;
         }
+        // Clearing an existing type layer keeps it (undoable) instead of deleting user data.
+        if had_session {
+            self.finish_text_edit();
+        }
+        self.active_text_layer_id = None;
         self.mark_canvas_dirty();
     }
 
@@ -1349,6 +1434,9 @@ impl AppState {
             })
         });
         if let Some(id) = active_id {
+            if self.text_edit.as_ref().map(|session| session.layer_id) != Some(id) {
+                self.begin_text_edit(id);
+            }
             self.active_text_layer_id = Some(id);
             if let Some(layer) = self.session.document.get_layer_mut(id) {
                 if let Some(mut config) = layer.text.clone() {
@@ -2871,6 +2959,8 @@ impl AppState {
     /// depth, and undoing back to it makes the selection edit the newest action again. Undo
     /// does not discard the selection stack, so the ordering survives a document undo.
     pub fn undo_action(&mut self) -> Option<&'static str> {
+        // A text gesture in progress must become a history step before it can be undone.
+        self.finish_text_edit();
         if self.selection_pending
             && !self.selection_undo.is_empty()
             && self.session.history.len() == self.selection_doc_depth
@@ -2879,12 +2969,16 @@ impl AppState {
         }
         let action = self.session.history.undo(&mut self.session.document);
         if action.is_some() {
+            if let Some(id) = self.active_text_layer_id {
+                self.select_text_layer(id);
+            }
             self.mark_canvas_dirty();
         }
         action
     }
 
     pub fn redo_action(&mut self) -> Option<&'static str> {
+        self.finish_text_edit();
         if self.selection_redo_pending
             && !self.selection_redo.is_empty()
             && self.session.history.len() == self.selection_doc_depth
@@ -2893,6 +2987,9 @@ impl AppState {
         }
         let action = self.session.history.redo(&mut self.session.document);
         if action.is_some() {
+            if let Some(id) = self.active_text_layer_id {
+                self.select_text_layer(id);
+            }
             self.mark_canvas_dirty();
         }
         action
@@ -3432,6 +3529,7 @@ impl AppState {
         // later finish would mark the just-saved document dirty again.
         self.finish_layer_style_edit();
         self.commit_layer_property_edit();
+        self.finish_text_edit();
         // Snapshot the recovery path before the document gains its real name, so an
         // untitled document's snapshot is also cleaned up after "Save As".
         let previous_autosave = self.autosave_path();
@@ -7007,6 +7105,7 @@ impl AppState {
     fn settle_active_session(&mut self) {
         self.finish_layer_style_edit();
         self.commit_layer_property_edit();
+        self.finish_text_edit();
         // Keep the UI-only guide/ruler layout with the session that is being parked.
         self.sync_editor_to_document();
     }
@@ -7617,5 +7716,110 @@ mod tab_drag_tests {
             "out-of-range target is rejected"
         );
         assert!(!state.move_tab_to(9999, 0), "unknown id is rejected");
+    }
+}
+
+#[cfg(test)]
+mod text_edit_polish_tests {
+    use super::AppState;
+    use glam::Vec2;
+
+    fn type_text(state: &mut AppState, text: &str) {
+        state.text.content = text.to_string();
+        state.sync_active_text_layer();
+    }
+
+    fn content(state: &AppState, id: u64) -> String {
+        state
+            .session
+            .document
+            .get_layer(id)
+            .and_then(|layer| layer.text.as_ref())
+            .map(|config| config.content.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn typing_is_one_undo_step_and_marks_the_document_dirty() {
+        let mut state = AppState::new(96, 64);
+        state.mark_saved();
+        let id = state.create_text_layer_at(Vec2::new(10.0, 10.0), None);
+        assert!(
+            !state.is_dirty(),
+            "creating an empty layer is not a document edit"
+        );
+        type_text(&mut state, "Hello");
+        state.commit_active_text();
+
+        assert!(state.is_dirty(), "text edits must mark the document dirty");
+        assert_eq!(content(&state, id), "Hello");
+        assert_eq!(
+            state.session.history.generation(),
+            1,
+            "one step for the gesture"
+        );
+
+        state.undo_action();
+        assert_eq!(content(&state, id), "", "undo restores the empty text");
+        state.redo_action();
+        assert_eq!(content(&state, id), "Hello");
+    }
+
+    #[test]
+    fn clearing_existing_text_keeps_the_layer_and_is_undoable() {
+        let mut state = AppState::new(96, 64);
+        let id = state.create_text_layer_at(Vec2::new(10.0, 10.0), None);
+        type_text(&mut state, "Keep me");
+        state.commit_active_text();
+
+        state.select_text_layer(id);
+        type_text(&mut state, "");
+        state.commit_active_text();
+
+        assert_eq!(
+            state
+                .session
+                .document
+                .get_layer(id)
+                .and_then(|layer| layer.text.as_ref())
+                .map(|c| c.content.as_str()),
+            Some(""),
+            "clearing existing text keeps the layer instead of destroying it"
+        );
+        state.undo_action();
+        assert_eq!(content(&state, id), "Keep me");
+    }
+
+    #[test]
+    fn moving_text_is_undoable() {
+        let mut state = AppState::new(96, 64);
+        let id = state.create_text_layer_at(Vec2::new(10.0, 10.0), None);
+        type_text(&mut state, "Move");
+        state.commit_active_text();
+
+        state.select_text_layer(id);
+        let original = state
+            .session
+            .document
+            .get_layer(id)
+            .and_then(|layer| layer.text.as_ref())
+            .map(|config| config.pos_x)
+            .expect("text config");
+        if let Some(layer) = state.session.document.get_layer_mut(id) {
+            if let Some(config) = &mut layer.text {
+                config.pos_x = original + 25.0;
+            }
+        }
+        state.finish_text_edit();
+
+        state.undo_action();
+        let restored = state
+            .session
+            .document
+            .get_layer(id)
+            .and_then(|layer| layer.text.as_ref())
+            .map(|config| config.pos_x)
+            .expect("text config");
+        assert_eq!(restored, original, "move is one undoable text gesture");
     }
 }
