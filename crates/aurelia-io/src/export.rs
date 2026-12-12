@@ -54,6 +54,12 @@ pub enum ExportError {
     /// The combined sprite-sheet dimensions do not fit the image container.
     #[error("a {width}x{height} sprite sheet cannot be encoded")]
     SheetTooLarge { width: u64, height: u64 },
+    /// The APNG encoder rejected the stream.
+    #[error("APNG encoder error: {0}")]
+    Apng(String),
+    /// The iterator produced a different number of frames than the declared animation length.
+    #[error("the animation declared {expected} frames but produced {actual}")]
+    FrameCountMismatch { expected: usize, actual: usize },
 }
 
 /// Resource bounds applied to one export.
@@ -630,6 +636,103 @@ pub fn export_animated_gif_with_limits(
 }
 
 // ── Frame sequence ───────────────────────────────────────────────────────────────────────────
+
+/// Encodes frames as an animated PNG (APNG), holding one frame at a time.
+///
+/// APNG declares its frame count in the `acTL` chunk before the first frame, so the caller
+/// supplies `frame_count`; a mismatch is a structured error instead of a truncated animation.
+/// Frame delays use `1/fps` seconds, which keeps 12 and 25 fps exact.
+pub fn export_animated_apng_stream<I>(
+    frames: I,
+    frame_count: usize,
+    width: u32,
+    height: u32,
+    fps: u32,
+    repeat: bool,
+    path: impl AsRef<Path>,
+    limits: &ExportLimits,
+) -> Result<(), ExportError>
+where
+    I: IntoIterator<Item = Vec<u8>>,
+{
+    let expected = frame_bytes(width, height, limits)?;
+    if frame_count == 0 {
+        return Err(ExportError::UnsupportedFormat);
+    }
+    if frame_count > limits.max_frames {
+        return Err(ExportError::TooManyFrames {
+            frames: frame_count,
+            max: limits.max_frames,
+        });
+    }
+    let required = (expected as u64).saturating_mul(frame_count as u64);
+    if required > limits.max_total_bytes {
+        return Err(ExportError::AggregateTooLarge {
+            required,
+            max: limits.max_total_bytes,
+        });
+    }
+    let delay_den = fps.clamp(1, u16::MAX as u32) as u16;
+
+    write_atomically(path.as_ref(), |target| {
+        let file = File::create(target)?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        // 0 plays means loop forever; a finite animation plays once.
+        encoder
+            .set_animated(frame_count as u32, if repeat { 0 } else { 1 })
+            .map_err(apng_error)?;
+        let mut writer = encoder.write_header().map_err(apng_error)?;
+
+        let mut written = 0usize;
+        for (index, data) in frames.into_iter().enumerate() {
+            if written >= frame_count {
+                return Err(ExportError::FrameCountMismatch {
+                    expected: frame_count,
+                    actual: written + 1,
+                });
+            }
+            check_frame_len(&data, index, expected)?;
+            writer.set_frame_delay(1, delay_den).map_err(apng_error)?;
+            writer.write_image_data(&data).map_err(apng_error)?;
+            written += 1;
+        }
+        if written != frame_count {
+            return Err(ExportError::FrameCountMismatch {
+                expected: frame_count,
+                actual: written,
+            });
+        }
+        writer.finish().map_err(apng_error)?;
+        Ok(())
+    })
+}
+
+fn apng_error(error: png::EncodingError) -> ExportError {
+    ExportError::Apng(error.to_string())
+}
+
+/// [`export_animated_apng_stream`] over borrowed frames, with default limits.
+pub fn export_animated_apng(
+    frames_rgba: &[Vec<u8>],
+    width: u32,
+    height: u32,
+    fps: u32,
+    repeat: bool,
+    path: impl AsRef<Path>,
+) -> Result<(), ExportError> {
+    export_animated_apng_stream(
+        frames_rgba.iter().cloned(),
+        frames_rgba.len(),
+        width,
+        height,
+        fps,
+        repeat,
+        path,
+        &ExportLimits::default(),
+    )
+}
 
 /// Writes each frame as its own image file, holding one frame at a time.
 pub fn export_frame_sequence_stream<I>(

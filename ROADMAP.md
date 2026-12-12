@@ -81,13 +81,12 @@ recovery, per-tab quit prompts, 16-tab cap; memory tooltip and 2 GiB warning; Cl
 
 ## Next — queued in order
 
-1. **APNG export (video proposal Phase A).** Lossless alpha animation with the cached pure-Rust
-   `png` encoder; see `docs/video-export.md`. This is the only video-adjacent path with no new
-   binary dependency.
-2. **Video Phase B decision.** MP4/WebM through an optional system FFmpeg, or a bundled encoder
+1. **Video Phase B decision.** MP4/WebM through an optional system FFmpeg, or a bundled encoder
    (x264/rav1e) once the supply-chain and licensing decision is made.
-3. **Text follow-ups and harness repair.** Layer-creation undo, IME composition, and the GUI
-   harness offsets so the smoke scenario is a usable release gate again.
+2. **Text follow-ups.** IME composition on the on-canvas editor; layer creation now has its own
+   undo step.
+3. **Harness scenarios.** The smoke scenario is retuned and green again; the older inspect,
+   lifecycle and font scenarios still use pre-tab coordinates.
 
 ---
 

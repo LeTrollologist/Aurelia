@@ -8,6 +8,7 @@ description = "File format encoders, decoders, PNG exporter, and binary project 
 [dependencies]
 aurelia-core = { path = "../aurelia-core", version = "3.23.0" }
 image = { workspace = true }
+png = { workspace = true }
 flate2 = "1.0"
 thiserror = { workspace = true }
 

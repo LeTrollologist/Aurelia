@@ -78,6 +78,18 @@ pub(crate) static STYLE_LIBRARY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mute
 pub(crate) static AUTOSAVE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
+/// A writable test directory under the crate target folder. OS temp can be ACL-locked.
+pub(crate) fn test_dir(tag: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp")
+        .join(tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("test directory");
+    dir
+}
+
+#[cfg(test)]
 thread_local! {
     static TEST_AUTOSAVE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
@@ -1323,6 +1335,22 @@ impl AppState {
                 .document
                 .update_text_layer_config(id, config, font);
         }
+        // Creating a type layer is a document change: it participates in undo and dirty state.
+        if let Some(index) = self
+            .session
+            .document
+            .layers
+            .iter()
+            .position(|layer| layer.id == id)
+        {
+            let layer = self.session.document.layers[index].clone();
+            self.session
+                .history
+                .push(Box::new(aurelia_core::history::AddLayerCommand {
+                    layer,
+                    insert_index: index,
+                }));
+        }
         self.select_text_layer(id);
         self.mark_canvas_dirty();
         self.set_status("Text layer created - type to add text");
@@ -1408,10 +1436,27 @@ impl AppState {
             .map(|config| !config.content.trim().is_empty())
             .unwrap_or(false);
         if content_empty && !before_had_content {
-            // A type layer that never had text is dropped on commit, as before.
+            // A type layer that never had text is dropped on commit, as before. The deletion is
+            // recorded so undo can bring the (empty) layer back and then remove its creation.
             self.text_edit = None;
             self.active_text_layer_id = None;
-            let _ = self.session.document.delete_layer(id);
+            if let Some(index) = self
+                .session
+                .document
+                .layers
+                .iter()
+                .position(|layer| layer.id == id)
+            {
+                let layer = self.session.document.layers[index].clone();
+                if self.session.document.delete_layer(id).is_some() {
+                    self.session.history.push(Box::new(
+                        aurelia_core::history::DeleteLayerCommand {
+                            layer,
+                            previous_index: index,
+                        },
+                    ));
+                }
+            }
             self.mark_canvas_dirty();
             return;
         }
@@ -6773,9 +6818,7 @@ mod style_preset_tests {
         let _guard = STYLE_LIBRARY_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let directory =
-            std::env::temp_dir().join(format!("aurelia-style-presets-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).expect("temp dir");
+        let directory = super::test_dir("style-presets");
         let path = directory.join("styles.aurp");
         std::env::set_var("AURELIA_STYLE_PRESETS_PATH", &path);
 
@@ -6902,9 +6945,7 @@ mod style_preset_rename_tests {
         let _guard = STYLE_LIBRARY_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let directory =
-            std::env::temp_dir().join(format!("aurelia-style-rename-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).expect("temp dir");
+        let directory = super::test_dir("style-rename");
         std::env::set_var("AURELIA_STYLE_PRESETS_PATH", directory.join("styles.aurp"));
 
         let mut state = AppState::new(8, 8);
@@ -7419,10 +7460,7 @@ mod autosave_multi_tab_tests {
         let _guard = AUTOSAVE_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let directory =
-            std::env::temp_dir().join(format!("aurelia-multi-autosave-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).expect("temp dir");
+        let directory = super::test_dir("multi-autosave");
         super::set_test_autosave_dir(Some(directory.clone()));
 
         let mut state = AppState::new(8, 8);
@@ -7552,11 +7590,7 @@ mod tab_hardening_tests {
         state.mark_editor_dirty();
         assert!(state.tab_dirty(first).unwrap());
 
-        let path = std::env::temp_dir().join(format!(
-            "aurelia-tab-save-{}-{}.aur",
-            std::process::id(),
-            second
-        ));
+        let path = super::test_dir("tab-save").join(format!("saved-{}.aur", second));
         state.save_project_to(&path).expect("save the active tab");
         let _ = std::fs::remove_file(&path);
         assert!(!state.tab_dirty(second).unwrap(), "saved tab is clean");
@@ -7646,10 +7680,7 @@ mod recovery_multi_tab_tests {
         let _guard = AUTOSAVE_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let directory =
-            std::env::temp_dir().join(format!("aurelia-recovery-tabs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).expect("temp dir");
+        let directory = super::test_dir("recovery-tabs");
         super::set_test_autosave_dir(Some(directory.clone()));
 
         let mut source = AppState::new(8, 8);
@@ -7744,19 +7775,17 @@ mod text_edit_polish_tests {
         let mut state = AppState::new(96, 64);
         state.mark_saved();
         let id = state.create_text_layer_at(Vec2::new(10.0, 10.0), None);
-        assert!(
-            !state.is_dirty(),
-            "creating an empty layer is not a document edit"
-        );
+        assert!(state.is_dirty(), "creating a type layer is a document edit");
+        state.mark_saved();
         type_text(&mut state, "Hello");
         state.commit_active_text();
 
         assert!(state.is_dirty(), "text edits must mark the document dirty");
         assert_eq!(content(&state, id), "Hello");
         assert_eq!(
-            state.session.history.generation(),
+            state.session.history.generation() - state.session.saved_generation,
             1,
-            "one step for the gesture"
+            "one step for the typing gesture"
         );
 
         state.undo_action();

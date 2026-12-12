@@ -1,6 +1,6 @@
 # Video and animation export: proposal and encoder spike
 
-**Status:** proposal only; no exporter code in this change.
+**Status:** proposal plus Phase A. APNG export shipped in v3.24.0; Phase B (MP4/WebM) still needs a decision.
 **Context:** Aurelia exports animated GIF, sprite sheets and PNG frame sequences. The animation
 timeline is 12 fps by default. There is no MP4/WebM path.
 
@@ -47,11 +47,14 @@ Lossless APNG size depends heavily on artwork; flat/synthetic content is the bes
 
 ## Recommendation
 
-### Phase A (next implementation): APNG export
+### Phase A (shipped, v3.24.0): APNG export
 
-Add animated PNG export to `aurelia-io`, using `png = "0.18"` as a direct dependency (already
-cached and already pulled in transitively by the image stack). This is the only animation format
-with alpha, no new binary dependency, and a validated encoder path today.
+`aurelia-io` now exposes `export_animated_apng_stream` and `export_animated_apng`. The encoder
+declares the frame count in `acTL` (a mismatch is a structured error), uses `1/fps` frame delays,
+writes 8-bit RGBA, and goes through the same atomic temp-and-rename path as the GIF exporter. The
+UI exposes APNG beside GIF, sprite sheet and PNG sequence. `png = "0.18"` is a direct dependency
+of `aurelia-io`; it was already in the lockfile through the image stack, so no new external
+binary or network build step is involved.
 
 - 8-bit RGBA output; 16-bit APNG is possible with the same encoder but players vary, so it is an
   explicit follow-up rather than a default.

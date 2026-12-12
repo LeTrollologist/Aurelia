@@ -274,11 +274,14 @@ mod tests {
     }
 
     fn temp_path(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "aurelia-styles-{tag}-{}-{}.aurp",
-            std::process::id(),
-            SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ))
+        // The crate target directory is writable even when OS temp is ACL-locked.
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "aurelia-styles-{tag}-{}-{}.aurp",
+                std::process::id(),
+                SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ))
     }
 
     #[test]

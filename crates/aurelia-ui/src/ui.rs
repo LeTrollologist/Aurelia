@@ -6142,7 +6142,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
     // ── Export Animation Modal ──
     if state.show_export_animation_dialog {
         egui::Window::new("🎬 Export Flipbook Animation")
-            .fixed_size(Vec2::new(360.0, 276.0))
+            .fixed_size(Vec2::new(360.0, 300.0))
             .collapsible(false)
             .resizable(false)
             .default_pos(ctx.screen_rect().center())
@@ -6204,6 +6204,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     ui.radio_value(&mut state.export_anim_format, 0, "GIF (.gif)");
                     ui.radio_value(&mut state.export_anim_format, 1, "Sprite Sheet (.png)");
                     ui.radio_value(&mut state.export_anim_format, 2, "PNG Sequence");
+                    ui.radio_value(&mut state.export_anim_format, 3, "APNG (.png)");
                 });
 
                 if state.export_anim_format == 1 {
@@ -6307,6 +6308,29 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             sw,
                                             sh,
                                             frame_count,
+                                            out_path.display()
+                                        )
+                                    })
+                                }
+                                3 => {
+                                    let out_path = out_dir.join("animation.png");
+                                    let frames =
+                                        state.timeline.frames.iter().map(|frame| {
+                                            frame.composite_layers(w, h, inc_bg, bg_val)
+                                        });
+                                    aurelia_io::export_animated_apng_stream(
+                                        frames,
+                                        frame_count,
+                                        w,
+                                        h,
+                                        state.export_anim_fps,
+                                        state.export_anim_loop,
+                                        &out_path,
+                                        &limits,
+                                    )
+                                    .map(|()| {
+                                        format!(
+                                            "Exported animated PNG (APNG) to {}",
                                             out_path.display()
                                         )
                                     })

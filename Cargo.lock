@@ -312,6 +312,7 @@ dependencies = [
  "glam",
  "image",
  "moxcms",
+ "png",
  "thiserror 1.0.69",
 ]
 

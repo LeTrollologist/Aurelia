@@ -152,7 +152,10 @@ mod tests {
 
     #[test]
     fn registry_entries_map_to_family_and_path() {
-        let dir = std::env::temp_dir().join(format!("aurelia-fonts-{}", std::process::id()));
+        // Use the crate target directory: OS temp can be ACL-locked on CI-like hosts.
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("aurelia-fonts-{}", std::process::id()));
         let fonts = dir.join("Fonts");
         std::fs::create_dir_all(&fonts).expect("temp dir");
         let file = fonts.join("Example.ttf");
