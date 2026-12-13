@@ -46,6 +46,19 @@ environment — so no detection verdicts are claimed for its installer, portable
 executable; the [release notes](release-notes/v3.24.0.md#virustotal) say the same. Results
 quoted for earlier releases describe those files and are not transferred forward.
 
+### Investigated false positives
+
+- **v3.24.0 portable zip** — Rising `Trojan.Kryptik@AI.80` (1/73 on the zip, 1/69 on the
+  contained exe). Verified as a heuristic false positive: valid Ed25519 signatures, matching
+  GitHub digest, zip exe byte-identical to the local release build, Defender clean, no packer,
+  and no networking/persistence imports. Full evidence, hashes and a vendor submission template:
+  [`docs/ANTIVIRUS_FALSE_POSITIVES.md`](docs/ANTIVIRUS_FALSE_POSITIVES.md).
+  The signed artifact was not changed; a false-positive report is the response.
+
+A detection is treated as a real incident if multiple reputable engines agree, a behavioural
+sample is reported, the signature or published digest does not match, or the build does not
+correspond to the signed source tag. In that case the release is withdrawn and the key rotated.
+
 - Scanning is enabled only when `VIRUSTOTAL_API_KEY` is present; local secrets belong in the
   gitignored `.env`.
 - `scan.mode` supports `off`, `advisory`, `threshold`, and `strict`; the current release uses
