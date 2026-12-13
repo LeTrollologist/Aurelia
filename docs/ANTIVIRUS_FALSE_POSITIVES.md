@@ -53,11 +53,28 @@ real supply-chain incident, and the case history.
   with behavioural evidence; the installer's extra engines are the same unsigned-Inno heuristics
   recorded for earlier releases.
 
+### Differential against v3.23.0
+
+The same engines already flag the **installer** on every release, so installer heuristics are
+chronic rather than new:
+
+| Release | Portable zip | Installer |
+| :--- | :--- | :--- |
+| v3.23.0 | 0 / 64 malicious | 5 / 65: APEX, Cylance, DeepInstinct, Rising, Skyhigh |
+| v3.24.0 | **1 / 73** (Rising only) | 5 / 73: the same five |
+
+The v3.24.0 executable is 8,624,128 bytes versus 8,587,776 for v3.23.0 (+36 KiB). The source diff
+between the tags is limited to the APNG exporter, the text-create undo step, documentation,
+version strings, tests and the installer version. Import tables are unchanged: no networking,
+service or write-registry APIs were added. That makes a new payload implausible; the more likely
+explanation is an AI heuristic reacting to the changed binary.
+
 ### Conclusion
 
 The evidence supports a **vendor-side heuristic false positive**, not a compromised artifact. The
 artifact is the signed release built from tag `v3.24.0`; nothing in the binary, package or source
-state indicates a payload, dropper or persistence mechanism.
+state indicates a payload, dropper or persistence mechanism, and the only newly flagged file is an
+exe whose build matches the release tree.
 
 ### Response
 
