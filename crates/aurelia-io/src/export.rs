@@ -1105,3 +1105,36 @@ pub fn export_sprite_sheet_with_limits(
         limits,
     )
 }
+
+/// Which video encoders a system FFmpeg provides. Probed once before offering MP4/WebM.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VideoEncoderSupport {
+    pub ffmpeg: bool,
+    pub h264: bool,
+    pub vp9: bool,
+}
+
+/// Runs `ffmpeg -hide_banner -encoders` once and reports whether libx264 / libvpx-vp9 exist.
+pub fn video_encoder_support() -> VideoEncoderSupport {
+    let output = std::process::Command::new(ffmpeg_program())
+        .args(["-hide_banner", "-encoders"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let has = |name: &str| {
+                text.lines()
+                    .any(|line| line.split_whitespace().nth(1) == Some(name))
+            };
+            VideoEncoderSupport {
+                ffmpeg: true,
+                h264: has("libx264"),
+                vp9: has("libvpx-vp9"),
+            }
+        }
+        _ => VideoEncoderSupport::default(),
+    }
+}

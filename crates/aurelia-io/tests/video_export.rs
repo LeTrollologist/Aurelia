@@ -106,3 +106,15 @@ fn mp4_and_webm_encode_when_ffmpeg_is_available() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[test]
+fn encoder_support_reports_h264_and_vp9_when_ffmpeg_present() {
+    if !ffmpeg_available() {
+        eprintln!("skipping encoder probe: FFmpeg not on PATH");
+        return;
+    }
+    let support = aurelia_io::video_encoder_support();
+    assert!(support.ffmpeg);
+    assert!(support.h264, "this FFmpeg build has libx264");
+    assert!(support.vp9, "this FFmpeg build has libvpx-vp9");
+}

@@ -384,6 +384,9 @@ fn render_title_bar(ui: &mut egui::Ui, state: &mut AppState) {
 }
 
 pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
+    // Join a finished export worker (if any) before drawing, so the status bar and the
+    // progress window see the outcome this frame.
+    state.poll_export_job();
     state.ui_ppp = ctx.pixels_per_point().max(0.01);
     let accent = state.session.document.theme.accent_color();
     let [ar, ag, ab, _] = accent.to_rgba8();
@@ -528,6 +531,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             });
                             if ui.button("🎬 Export Animation...").clicked() {
                                 state.show_export_animation_dialog = true;
+                                state.video_support = None;
+                                state.video_support = None;
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -1474,6 +1479,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                         .clicked()
                     {
                         state.show_export_animation_dialog = true;
+                        state.video_support = None;
                     }
                 });
 
@@ -6160,6 +6166,15 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                 // reason an export is refused is visible before the button is pressed.
                 let limits = aurelia_io::ExportLimits::default();
                 let frame_count = state.timeline.frames.len();
+                if state.export_anim_format >= 4 && state.video_support.is_none() {
+                    state.video_support = Some(aurelia_io::video_encoder_support());
+                }
+                let video_support = state.video_support.clone();
+                let video_unsupported = match state.export_anim_format {
+                    4 => !video_support.as_ref().is_some_and(|support| support.h264),
+                    5 => !video_support.as_ref().is_some_and(|support| support.vp9),
+                    _ => false,
+                };
                 let per_frame_bytes = (state.session.document.width as u64)
                     * (state.session.document.height as u64)
                     * 4;
@@ -6172,7 +6187,8 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     || state.session.document.height > limits.max_dimension
                     || frame_count > limits.max_frames
                     || (!is_video && total_bytes > limits.max_total_bytes)
-                    || video_odd;
+                    || video_odd
+                    || video_unsupported;
 
                 ui.horizontal(|ui| {
                     ui.label(
@@ -6232,7 +6248,14 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                 ui.checkbox(&mut state.export_anim_loop, "Infinite Loop (Repeat)");
 
                 ui.add_space(4.0);
-                let (budget_color, budget_text) = if video_odd {
+                let (budget_color, budget_text) = if video_unsupported {
+                    let message = if video_support.as_ref().is_some_and(|support| support.ffmpeg) {
+                        "FFmpeg was found but lacks the selected encoder (libx264 / libvpx-vp9)."
+                    } else {
+                        "FFmpeg was not found on PATH (AURELIA_FFMPEG overrides); MP4/WebM is unavailable."
+                    };
+                    (Color32::from_rgb(228, 120, 96), message.to_string())
+                } else if video_odd {
                     (
                         Color32::from_rgb(228, 120, 96),
                         format!(
@@ -6270,12 +6293,18 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                 };
                 ui.label(RichText::new(budget_text).size(9.5).color(budget_color));
                 if is_video {
+                    let status = match &video_support {
+                        Some(support) if support.ffmpeg => format!(
+                            "FFmpeg detected: H.264 {}, VP9 {}. No encoder is bundled.",
+                            if support.h264 { "yes" } else { "no" },
+                            if support.vp9 { "yes" } else { "no" }
+                        ),
+                        _ => "FFmpeg not found on PATH (AURELIA_FFMPEG overrides); no encoder is bundled.".to_string(),
+                    };
                     ui.label(
-                        RichText::new(
-                            "MP4/WebM require FFmpeg on PATH (AURELIA_FFMPEG overrides); no encoder is bundled.",
-                        )
-                        .size(9.0)
-                        .color(Color32::from_rgb(120, 112, 96)),
+                        RichText::new(status)
+                            .size(9.0)
+                            .color(Color32::from_rgb(120, 112, 96)),
                     );
                 }
 
@@ -6293,155 +6322,48 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             )
                             .clicked()
                         {
-                            state.timeline.sync_from_document(&state.session.document);
-                            let w = state.session.document.width;
-                            let h = state.session.document.height;
-                            let bg_val = state.session.document.background_value;
-                            let inc_bg = !state.session.document.is_transparent;
+                            // The worker clones the timeline and encodes off the UI thread.
+                            state.video_support = None;
+                            state.start_animation_export(std::path::PathBuf::from("exports"));
 
-                            let out_dir = std::path::PathBuf::from("exports");
-                            let _ = std::fs::create_dir_all(&out_dir);
-
-                            // Frames are composited as the encoder consumes them: no second copy
-                            // of the animation is held in memory.
-                            let result = match state.export_anim_format {
-                                0 => {
-                                    let out_path = out_dir.join("animation.gif");
-                                    let frames =
-                                        state.timeline.frames.iter().map(|frame| {
-                                            frame.composite_layers(w, h, inc_bg, bg_val)
-                                        });
-                                    aurelia_io::export_animated_gif_stream(
-                                        frames,
-                                        w,
-                                        h,
-                                        state.export_anim_fps,
-                                        state.export_anim_loop,
-                                        &out_path,
-                                        &limits,
-                                    )
-                                    .map(|()| {
-                                        format!("Exported animated GIF to {}", out_path.display())
-                                    })
-                                }
-                                1 => {
-                                    let out_path = out_dir.join("spritesheet.png");
-                                    let frames =
-                                        state.timeline.frames.iter().map(|frame| {
-                                            frame.composite_layers(w, h, inc_bg, bg_val)
-                                        });
-                                    aurelia_io::export_sprite_sheet_stream(
-                                        frames,
-                                        w,
-                                        h,
-                                        state.sprite_columns,
-                                        &out_path,
-                                        &limits,
-                                    )
-                                    .map(|(sw, sh)| {
-                                        format!(
-                                            "Exported {}×{} sprite sheet ({} frames) to {}",
-                                            sw,
-                                            sh,
-                                            frame_count,
-                                            out_path.display()
-                                        )
-                                    })
-                                }
-                                3 => {
-                                    let out_path = out_dir.join("animation.png");
-                                    let frames =
-                                        state.timeline.frames.iter().map(|frame| {
-                                            frame.composite_layers(w, h, inc_bg, bg_val)
-                                        });
-                                    aurelia_io::export_animated_apng_stream(
-                                        frames,
-                                        frame_count,
-                                        w,
-                                        h,
-                                        state.export_anim_fps,
-                                        state.export_anim_loop,
-                                        &out_path,
-                                        &limits,
-                                    )
-                                    .map(|()| {
-                                        format!(
-                                            "Exported animated PNG (APNG) to {}",
-                                            out_path.display()
-                                        )
-                                    })
-                                }
-                                4 => {
-                                    let out_path = out_dir.join("animation.mp4");
-                                    let frames = state.timeline.frames.iter().map(|frame| {
-                                        frame.composite_layers(w, h, true, bg_val)
-                                    });
-                                    aurelia_io::export_video_stream(
-                                        frames,
-                                        w,
-                                        h,
-                                        state.export_anim_fps,
-                                        aurelia_io::VideoFormat::Mp4H264,
-                                        &out_path,
-                                        &limits,
-                                    )
-                                    .map(|()| {
-                                        format!("Exported MP4 (H.264) to {}", out_path.display())
-                                    })
-                                }
-                                5 => {
-                                    let out_path = out_dir.join("animation.webm");
-                                    let frames = state.timeline.frames.iter().map(|frame| {
-                                        frame.composite_layers(w, h, true, bg_val)
-                                    });
-                                    aurelia_io::export_video_stream(
-                                        frames,
-                                        w,
-                                        h,
-                                        state.export_anim_fps,
-                                        aurelia_io::VideoFormat::WebmVP9,
-                                        &out_path,
-                                        &limits,
-                                    )
-                                    .map(|()| {
-                                        format!("Exported WebM (VP9) to {}", out_path.display())
-                                    })
-                                }
-                                _ => {
-                                    let frames =
-                                        state.timeline.frames.iter().map(|frame| {
-                                            frame.composite_layers(w, h, inc_bg, bg_val)
-                                        });
-                                    aurelia_io::export_frame_sequence_stream(
-                                        frames,
-                                        w,
-                                        h,
-                                        &out_dir,
-                                        "frame",
-                                        aurelia_io::ExportFormat::Png,
-                                        &limits,
-                                    )
-                                    .map(|paths| {
-                                        format!(
-                                            "Exported {} frames to {}",
-                                            paths.len(),
-                                            out_dir.display()
-                                        )
-                                    })
-                                }
-                            };
-
-                            match result {
-                                Ok(message) => state.set_status(message),
-                                Err(error) => state.set_status(format!("Export failed: {}", error)),
-                            }
-                            state.show_export_animation_dialog = false;
                         }
                     });
                     if ui.button("Cancel").clicked() {
                         state.show_export_animation_dialog = false;
                     }
                 });
+            });
+    }
+
+    // ── Background export progress ──
+    if let Some(job) = &state.export_job {
+        egui::Window::new("Exporting animation")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&job.label).strong().size(12.0));
+                let (done, total) = job.progress();
+                let fraction = if total > 0 {
+                    done as f32 / total as f32
+                } else {
+                    0.0
+                };
+                ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).show_percentage());
+                ui.label(format!(
+                    "{} / {} frames · {:.1} s",
+                    done,
+                    total,
+                    job.started.elapsed().as_secs_f32()
+                ));
+                if job.is_cancelling() {
+                    ui.label("Cancelling…");
+                } else if done as usize >= total {
+                    ui.label("Finalizing…");
+                }
+                if !job.is_cancelling() && ui.button("Cancel").clicked() {
+                    job.request_cancel();
+                }
             });
     }
 

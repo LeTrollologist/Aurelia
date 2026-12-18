@@ -187,6 +187,13 @@ extern "system" {
     fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
     fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> i32;
     fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: i32) -> i32;
+    fn SetTimer(
+        hWnd: HWND,
+        nIDEvent: usize,
+        uElapse: u32,
+        lpTimerFunc: *const std::ffi::c_void,
+    ) -> usize;
+    fn KillTimer(hWnd: HWND, uIDEvent: usize) -> i32;
     fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) -> i32;
     fn TranslateMessage(lpMsg: *const MSG) -> i32;
     fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
@@ -596,6 +603,8 @@ struct AureliaDesktopApp {
     last_clipboard_seq: u32,
     /// Timestamp of the previous autosave check.
     last_autosave_tick: Instant,
+    /// 100 ms repaint timer active while a background animation export runs.
+    export_render_timer: bool,
 }
 
 fn hit_test_transform_handle(
@@ -3515,6 +3524,17 @@ unsafe extern "system" fn window_proc_impl(
 
             EndPaint(hwnd, &ps);
 
+            // A background export keeps the UI ticking: one 100 ms timer drives repaints while
+            // the worker thread encodes, and is removed as soon as the job finishes.
+            let export_active = app.state.export_job.is_some();
+            if export_active && !app.export_render_timer {
+                SetTimer(hwnd, 1, 100, std::ptr::null());
+                app.export_render_timer = true;
+            } else if !export_active && app.export_render_timer {
+                KillTimer(hwnd, 1);
+                app.export_render_timer = false;
+            }
+
             // 8b. Handle pending clipboard actions from the Edit menu. They run here because
             // only the host window owns the Win32 clipboard.
             if let Some(action) = app.state.pending_edit_action.take() {
@@ -3868,6 +3888,13 @@ unsafe extern "system" fn window_proc_impl(
             }
             DragFinish(hdrop);
             InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        0x0113 => {
+            // WM_TIMER: repaint progress for a running background export.
+            if wparam == 1 {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4436,6 +4463,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stroke_size_scale: 1.0,
         last_window_title: String::new(),
         last_autosave_tick: Instant::now(),
+        export_render_timer: false,
     });
     let app_ptr = Box::into_raw(desktop_app);
 

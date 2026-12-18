@@ -921,6 +921,10 @@ pub struct AppState {
     pub export_anim_fps: u32,
     pub export_anim_format: u8, // 0: GIF, 1: WebP, 2: PNG Sequence
     pub export_anim_loop: bool,
+    /// Background animation export in progress, if any.
+    pub export_job: Option<crate::export_job::ExportJob>,
+    /// Cached result of probing the system FFmpeg encoders for the open export dialog.
+    pub video_support: Option<aurelia_io::VideoEncoderSupport>,
 
     // ── Floating Mixing Scratchpad ──
     pub show_scratchpad: bool,
@@ -1225,6 +1229,8 @@ impl AppState {
             export_anim_fps: 12,
             export_anim_format: 0,
             export_anim_loop: true,
+            export_job: None,
+            video_support: None,
 
             show_scratchpad: false,
             scratchpad_w: 360,
@@ -7518,7 +7524,7 @@ mod tab_cap_tests {
         // Keep the initial tab, then fill the strip.
         state.mark_editor_dirty();
         for index in 1..AppState::MAX_TABS {
-            let id = state.open_document_in_tab(Document::new(4, 4));
+            state.open_document_in_tab(Document::new(4, 4));
             state.session.document_path =
                 Some(std::path::PathBuf::from(format!("tab-{index}.aur")));
         }

@@ -1,6 +1,6 @@
 # Video and animation export: proposal and encoder spike
 
-**Status:** proposal, Phase A (APNG, v3.24.0) and Phase B (MP4/WebM through an optional system FFmpeg, v3.25.0) are implemented. Phase C (bundled encoder) remains undecided.
+**Status:** proposal, Phase A (APNG, v3.24.0), Phase B (MP4/WebM through an optional system FFmpeg, v3.25.0) and background/progress/cancel export (v3.26.0) are implemented. Phase C (bundled encoder) remains undecided.
 **Context:** Aurelia exports animated GIF, sprite sheets and PNG frame sequences. The animation
 timeline is 12 fps by default. There is no MP4/WebM path.
 
@@ -101,6 +101,20 @@ If bundling is required, the two credible choices are:
 
 Vendoring either requires network or a vendored source tree, plus release-note and licence
 updates. Not recommended before Phase A/B prove the demand.
+
+### Background export, progress and encoder detection (v3.26.0)
+
+- Animation export runs on a worker thread: `AppState::start_animation_export` clones the timeline
+  and spawns `aurelia-export`, so the UI keeps painting. A 100 ms Win32 timer drives progress
+  repaints while the job is active and is removed when it ends.
+- A progress window shows frames composited, elapsed time, a progress bar and a Cancel button;
+  Cancel sets an atomic flag, the frame producer yields an invalid frame, and the exporter unwinds
+  through its normal validation path (removing temp files). Video output may spend a moment in
+  FFmpeg after the last frame, shown as "Finalizing…".
+- The export dialog probes the system FFmpeg once (`video_encoder_support`) for `libx264` and
+  `libvpx-vp9`, shows what was found, and disables MP4/WebM with a clear message when the encoder
+  or FFmpeg is missing.
+- Cost: the worker holds a clone of the timeline for the duration of the export.
 
 ## Verification plan
 

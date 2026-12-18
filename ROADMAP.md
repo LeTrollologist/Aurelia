@@ -86,6 +86,11 @@ dialog exposes both, composites alpha over the background, refuses odd dimension
 missing FFmpeg cleanly. No encoder is bundled. Phase C (a bundled x264/rav1e encoder) remains a
 supply-chain decision only if system FFmpeg proves unacceptable.
 
+## Shipped — v3.26.0: background export
+
+Animation export (GIF, sprite sheet, sequence, APNG, MP4, WebM) runs on a worker thread with a
+progress window, cancel, a Win32 repaint timer, and FFmpeg encoder detection before export.
+
 ## Next — queued in order
 
 1. **Text follow-ups.** IME composition on the on-canvas editor; layer creation now has its own
