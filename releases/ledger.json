@@ -1,8 +1,47 @@
 {
   "product": "Aurelia",
   "source": "https://github.com/LeTrollologist/Aurelia/releases",
-  "generated_at": "2026-12-12T18:05:59+00:00",
+  "generated_at": "2026-12-18T10:14:25+00:00",
   "releases": [
+    {
+      "tag": "v3.25.0",
+      "version": "3.25.0",
+      "published_at": "2026-12-18T10:13:44Z",
+      "prerelease": false,
+      "url": "https://github.com/LeTrollologist/Aurelia/releases/tag/v3.25.0",
+      "assets": [
+        {
+          "name": "Aurelia-Setup-3.25.0.exe",
+          "bytes": 4975000,
+          "sha256": "6a48a048b1b1944752ec428f9394038313490a9ab1e16fbc228cdac1afd1f622"
+        },
+        {
+          "name": "Aurelia-Setup-3.25.0.exe.sig",
+          "bytes": 64,
+          "sha256": "00f2aedd1c01909ed61be820ac97b58708d3514901580a757019174a01088e6a"
+        },
+        {
+          "name": "Aurelia-v3.25.0-win64.zip",
+          "bytes": 3916668,
+          "sha256": "21aac1944aa570e7c381f83b6ee0ee4f9440db04790e3379e6c117938025c591"
+        },
+        {
+          "name": "Aurelia-v3.25.0-win64.zip.sig",
+          "bytes": 64,
+          "sha256": "051341bc07bdb343ee22c078181689bc441d0570d3d4b1f75c9d1c31fbd49060"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "bytes": 183,
+          "sha256": "e75304540f024fc585d705251ab9d89f4a64babbe0517dbcc3c70dd1c943c464"
+        },
+        {
+          "name": "SHA256SUMS.txt.sig",
+          "bytes": 64,
+          "sha256": "c39a8172ba9e11bb7fee9a84d921281d3293075188e84b15d558cc52c7bcddfd"
+        }
+      ]
+    },
     {
       "tag": "v3.24.0",
       "version": "3.24.0",
