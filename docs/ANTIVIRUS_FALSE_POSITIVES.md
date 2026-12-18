@@ -84,6 +84,61 @@ exe whose build matches the release tree.
   incident: revoke the release, rotate the signing key, audit the build machine, and publish a
   security advisory.
 
+## Rising contact channels (checked 2026-12-18)
+
+- `fp@rising.com.cn` **rejects mail**: Google returned `550 5.7.1 User in black list`. This is a
+  mailbox-side block on the sender, not an attachment problem; other independent developers report
+  the same error on Rising's own forum. Do not keep retrying this address.
+- The legacy FileCheck portal (`mailcenter.rising.com.cn/FileCheck`, and its `filecheck_en`
+  variant over HTTP and HTTPS) currently answers **404**. Do not rely on it.
+- The live channel is the Rising forum's **"可疑文件交流" (Suspicious file exchange)** section,
+  under the **疑似误报 (suspected false positive)** category:
+  https://bbs.rising.com.cn/forum-15-1.html. Posting requires a forum account; a public thread is
+  the documented route when email is unavailable. The section rules ask for the product name,
+  product version, virus-database version, detection name and the suspect file; files over 2 MB
+  are accepted through a download link. We cannot supply a local Rising client/database version,
+  so state that the finding is VirusTotal-sourced and say so explicitly.
+- Forum staff reply in public threads and have removed confirmed AI-heuristic false positives
+  before; there is no private ticket unless the public route fails.
+
+## Forum post template (category: 疑似误报)
+
+Title: **Aurelia v3.24.0 - Trojan.Kryptik@AI.80 疑似误报 / suspected false positive (1/73)**
+
+```text
+尊敬的瑞星安全团队 / Dear Rising Security Team,
+
+我们请求人工复核一个疑似误报。
+We request a manual review of a suspected false positive.
+
+软件 / Software: Aurelia v3.24.0 (GPL-3.0, native Rust Windows illustration app)
+来源 / Source: https://github.com/LeTrollologist/Aurelia (tag v3.24.0)
+报毒引擎 / Engine: Rising
+检测名称 / Detection: Trojan.Kryptik@AI.80 (RDML:Akuul9pcocALx038brZGWQ)
+VirusTotal: 1/73 (zip), 1/69 (contained exe); the only engine is Rising.
+
+文件 / Files (SHA-256):
+- Aurelia-v3.24.0-win64.zip: 3a910530010e4890f2533b9222a44efc04a03ea113b905e5d2ba3d7ea87874cd
+  https://github.com/LeTrollologist/Aurelia/releases/download/v3.24.0/Aurelia-v3.24.0-win64.zip
+- aurelia.exe (inside): 59a6e55647afe2ea15206f0a00dbce200ed9cb6322173b3cae8f2cec6e8e4fb9
+
+说明 / Notes:
+- We do not have a local Rising client on the build machine, so product/virus-database versions
+  are unavailable; the verdict comes from VirusTotal.
+- The archive contains only aurelia.exe, its icon and documentation; no dropper or scripts.
+- The artifact, manifest and installer verify against the project Ed25519 public key; the GitHub
+  digest matches. The exe is byte-identical to the local release build.
+- Microsoft Defender reports no threats; the PE is not packed and imports no networking APIs.
+- v3.23.0's zip was 0/64; the same five installer heuristics (APEX, Cylance, DeepInstinct, Rising,
+  Skyhigh) already appeared on v3.23.0.
+- Email to fp@rising.com.cn was rejected with 550 5.7.1 User in black list, so we report here.
+
+请求 / Request: 请人工复核并确认是否为误报；若确认，请更新检测规则。
+Please confirm whether this is a false positive and update the detection rule if so.
+
+谢谢 / Thank you.
+```
+
 ## False-positive submission template
 
 > **Subject:** False positive — Aurelia v3.24.0 portable zip
