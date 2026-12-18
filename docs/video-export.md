@@ -1,6 +1,6 @@
 # Video and animation export: proposal and encoder spike
 
-**Status:** proposal plus Phase A. APNG export shipped in v3.24.0; Phase B (MP4/WebM) still needs a decision.
+**Status:** proposal, Phase A (APNG, v3.24.0) and Phase B (MP4/WebM through an optional system FFmpeg, v3.25.0) are implemented. Phase C (bundled encoder) remains undecided.
 **Context:** Aurelia exports animated GIF, sprite sheets and PNG frame sequences. The animation
 timeline is 12 fps by default. There is no MP4/WebM path.
 
@@ -68,9 +68,15 @@ binary or network build step is involved.
 - Progress/cancel through the existing export dialog; no background thread requirement beyond the
   existing export worker if any.
 
-### Phase B: MP4/WebM through an optional system FFmpeg
+### Phase B (shipped, v3.25.0): MP4/WebM through an optional system FFmpeg
 
-Implement video export as an **opt-in, detected external tool**, not a bundled encoder:
+Implemented as an **opt-in external tool**, not a bundled encoder: `export_video_stream` spawns
+`ffmpeg` (or `AURELIA_FFMPEG`) with a fixed argument vector and streams raw RGBA frames to stdin.
+The dialog offers MP4 (libx264, CRF 20, `+faststart`) and WebM (libvpx-vp9, CRF 32); alpha is
+composited over the document background, odd dimensions are refused with an explicit message, and
+`max_frames`/`max_dimension` apply (the aggregate raw-byte limit does not, because frames are
+never retained). A missing FFmpeg fails with `FfmpegUnavailable`; no encoder binary ships with
+Aurelia. Original design notes:
 
 - Detect `ffmpeg` on PATH (plus a user-configured path). Show version and required encoders; if
   absent, disable the option with an explanation instead of failing at export time.

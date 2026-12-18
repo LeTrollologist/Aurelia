@@ -45,7 +45,9 @@ real supply-chain incident, and the case history.
   `UrlMon` networking imports. The only registry imports are read-only font-enumeration calls
   (`RegOpenKeyExW`, `RegEnumValueW`, `RegCloseKey`); there are no service, token or run-key writes.
   `CreateProcessW` and `cmd.exe` strings come from Rust's standard library process module, not
-  from application code (the source has no `Command::new`).
+  from application code (the source has no `Command::new`). **From v3.25.0 onward** the video
+  exporter intentionally spawns a user-installed `ffmpeg` with a fixed argument vector; that is
+  the only application-level process launch.
 - **Strings:** the only process-related strings come from Rust's standard library process module
   (`cmd.exe` argument handling, `CreateProcessW`); the URLs found are font/XMP license namespaces
   and an egui documentation link. No remote endpoint, persistence key or download command.

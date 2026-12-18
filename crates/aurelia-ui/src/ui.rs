@@ -6142,7 +6142,7 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
     // ── Export Animation Modal ──
     if state.show_export_animation_dialog {
         egui::Window::new("🎬 Export Flipbook Animation")
-            .fixed_size(Vec2::new(360.0, 300.0))
+            .fixed_size(Vec2::new(360.0, 350.0))
             .collapsible(false)
             .resizable(false)
             .default_pos(ctx.screen_rect().center())
@@ -6164,10 +6164,15 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     * (state.session.document.height as u64)
                     * 4;
                 let total_bytes = per_frame_bytes.saturating_mul(frame_count as u64);
+                let is_video = state.export_anim_format >= 4;
+                let video_odd = is_video
+                    && (state.session.document.width % 2 != 0
+                        || state.session.document.height % 2 != 0);
                 let over_limit = state.session.document.width > limits.max_dimension
                     || state.session.document.height > limits.max_dimension
                     || frame_count > limits.max_frames
-                    || total_bytes > limits.max_total_bytes;
+                    || (!is_video && total_bytes > limits.max_total_bytes)
+                    || video_odd;
 
                 ui.horizontal(|ui| {
                     ui.label(
@@ -6203,8 +6208,14 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     );
                     ui.radio_value(&mut state.export_anim_format, 0, "GIF (.gif)");
                     ui.radio_value(&mut state.export_anim_format, 1, "Sprite Sheet (.png)");
+                });
+                ui.horizontal(|ui| {
                     ui.radio_value(&mut state.export_anim_format, 2, "PNG Sequence");
                     ui.radio_value(&mut state.export_anim_format, 3, "APNG (.png)");
+                });
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut state.export_anim_format, 4, "MP4 (H.264, FFmpeg)");
+                    ui.radio_value(&mut state.export_anim_format, 5, "WebM (VP9, FFmpeg)");
                 });
 
                 if state.export_anim_format == 1 {
@@ -6221,7 +6232,15 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                 ui.checkbox(&mut state.export_anim_loop, "Infinite Loop (Repeat)");
 
                 ui.add_space(4.0);
-                let (budget_color, budget_text) = if over_limit {
+                let (budget_color, budget_text) = if video_odd {
+                    (
+                        Color32::from_rgb(228, 120, 96),
+                        format!(
+                            "MP4/WebM needs even dimensions; current canvas is {}x{}",
+                            state.session.document.width, state.session.document.height
+                        ),
+                    )
+                } else if over_limit {
                     (
                         Color32::from_rgb(228, 120, 96),
                         format!(
@@ -6229,6 +6248,14 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                             total_bytes as f64 / (1024.0 * 1024.0),
                             limits.max_frames,
                             limits.max_total_bytes / (1024 * 1024)
+                        ),
+                    )
+                } else if is_video {
+                    (
+                        Color32::from_rgb(150, 140, 118),
+                        format!(
+                            "Streams {} frames to a system FFmpeg (alpha is composited over the background)",
+                            frame_count
                         ),
                     )
                 } else {
@@ -6242,6 +6269,15 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                     )
                 };
                 ui.label(RichText::new(budget_text).size(9.5).color(budget_color));
+                if is_video {
+                    ui.label(
+                        RichText::new(
+                            "MP4/WebM require FFmpeg on PATH (AURELIA_FFMPEG overrides); no encoder is bundled.",
+                        )
+                        .size(9.0)
+                        .color(Color32::from_rgb(120, 112, 96)),
+                    );
+                }
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -6333,6 +6369,42 @@ pub fn render_ui(ctx: &egui::Context, state: &mut AppState) {
                                             "Exported animated PNG (APNG) to {}",
                                             out_path.display()
                                         )
+                                    })
+                                }
+                                4 => {
+                                    let out_path = out_dir.join("animation.mp4");
+                                    let frames = state.timeline.frames.iter().map(|frame| {
+                                        frame.composite_layers(w, h, true, bg_val)
+                                    });
+                                    aurelia_io::export_video_stream(
+                                        frames,
+                                        w,
+                                        h,
+                                        state.export_anim_fps,
+                                        aurelia_io::VideoFormat::Mp4H264,
+                                        &out_path,
+                                        &limits,
+                                    )
+                                    .map(|()| {
+                                        format!("Exported MP4 (H.264) to {}", out_path.display())
+                                    })
+                                }
+                                5 => {
+                                    let out_path = out_dir.join("animation.webm");
+                                    let frames = state.timeline.frames.iter().map(|frame| {
+                                        frame.composite_layers(w, h, true, bg_val)
+                                    });
+                                    aurelia_io::export_video_stream(
+                                        frames,
+                                        w,
+                                        h,
+                                        state.export_anim_fps,
+                                        aurelia_io::VideoFormat::WebmVP9,
+                                        &out_path,
+                                        &limits,
+                                    )
+                                    .map(|()| {
+                                        format!("Exported WebM (VP9) to {}", out_path.display())
                                     })
                                 }
                                 _ => {

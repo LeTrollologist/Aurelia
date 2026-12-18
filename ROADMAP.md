@@ -79,13 +79,18 @@ expected-rejection files; the latter assert `Unsupported` and are not counted as
 recovery, per-tab quit prompts, 16-tab cap; memory tooltip and 2 GiB warning; Close other/Close all;
 467 tests green plus an ignored 4K multi-document soak).
 
+## Shipped — v3.25.0: MP4/WebM export (Phase B)
+
+`export_video_stream` encodes MP4 (H.264) and WebM (VP9) through an optional system FFmpeg; the
+dialog exposes both, composites alpha over the background, refuses odd dimensions, and reports a
+missing FFmpeg cleanly. No encoder is bundled. Phase C (a bundled x264/rav1e encoder) remains a
+supply-chain decision only if system FFmpeg proves unacceptable.
+
 ## Next — queued in order
 
-1. **Video Phase B decision.** MP4/WebM through an optional system FFmpeg, or a bundled encoder
-   (x264/rav1e) once the supply-chain and licensing decision is made.
-2. **Text follow-ups.** IME composition on the on-canvas editor; layer creation now has its own
+1. **Text follow-ups.** IME composition on the on-canvas editor; layer creation now has its own
    undo step.
-3. **Harness scenarios.** The smoke scenario is retuned and green again; the older inspect,
+2. **Harness scenarios.** The smoke scenario is retuned and green again; the older inspect,
    lifecycle and font scenarios still use pre-tab coordinates.
 
 ---

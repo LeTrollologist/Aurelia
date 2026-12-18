@@ -60,6 +60,24 @@ pub enum ExportError {
     /// The iterator produced a different number of frames than the declared animation length.
     #[error("the animation declared {expected} frames but produced {actual}")]
     FrameCountMismatch { expected: usize, actual: usize },
+    /// MP4/WebM export needs a system FFmpeg (no encoder is bundled).
+    #[error("FFmpeg was not found; install FFmpeg and make sure `ffmpeg` is on PATH (or set AURELIA_FFMPEG)")]
+    FfmpegUnavailable,
+    /// H.264/VP9 encoders require even frame dimensions.
+    #[error("video export needs even dimensions; {width}x{height} is odd")]
+    VideoOddDimensions { width: u32, height: u32 },
+    /// FFmpeg exited with a failure status.
+    #[error("FFmpeg failed during encoding (exit status: {code:?})")]
+    FfmpegFailed { code: Option<i32> },
+}
+
+/// Video container/codec choices for [`export_video_stream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFormat {
+    /// MP4 container with H.264 (`libx264`), yuv420p.
+    Mp4H264,
+    /// WebM container with VP9 (`libvpx-vp9`), yuv420p.
+    WebmVP9,
 }
 
 /// Resource bounds applied to one export.
@@ -732,6 +750,166 @@ pub fn export_animated_apng(
         path,
         &ExportLimits::default(),
     )
+}
+
+/// Returns true when a usable FFmpeg executable answers `-version`.
+///
+/// `AURELIA_FFMPEG` overrides the executable name/path; otherwise `ffmpeg` is resolved on PATH.
+pub fn ffmpeg_available() -> bool {
+    let program = ffmpeg_program();
+    std::process::Command::new(program)
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn ffmpeg_program() -> std::ffi::OsString {
+    std::env::var_os("AURELIA_FFMPEG").unwrap_or_else(|| std::ffi::OsString::from("ffmpeg"))
+}
+
+/// Encodes frames to MP4 (H.264) or WebM (VP9) through a **system FFmpeg** process.
+///
+/// Frames are streamed as raw RGBA over stdin, one at a time, so memory stays bounded by one
+/// frame. Frames are expected to be opaque RGBA (the caller composites the background); H.264 and
+/// VP9 output here carry no alpha. Dimensions must be even, which both encoders require.
+///
+/// No FFmpeg binary is bundled: `ffmpeg` must be on PATH or named by `AURELIA_FFMPEG`. The
+/// argument vector is fixed (no shell), stderr/stdout are discarded, and the output is written to
+/// a sibling temp file that is renamed on success and removed on failure.
+///
+/// `limits.max_frames` and `limits.max_dimension` apply; `max_total_bytes` does not, because the
+/// raw frames are never retained as one buffer.
+pub fn export_video_stream<I>(
+    frames: I,
+    width: u32,
+    height: u32,
+    fps: u32,
+    format: VideoFormat,
+    path: impl AsRef<Path>,
+    limits: &ExportLimits,
+) -> Result<(), ExportError>
+where
+    I: IntoIterator<Item = Vec<u8>>,
+{
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err(ExportError::VideoOddDimensions { width, height });
+    }
+    let expected = frame_bytes(width, height, limits)?;
+    if fps == 0 {
+        return Err(ExportError::UnsupportedFormat);
+    }
+
+    write_atomically(path.as_ref(), |target| {
+        let program = ffmpeg_program();
+        let size = format!("{width}x{height}");
+        let rate = fps.to_string();
+        let target_arg = target.as_os_str().to_owned();
+        let mut command = std::process::Command::new(&program);
+        command
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-y")
+            .arg("-f")
+            .arg("rawvideo")
+            .arg("-pix_fmt")
+            .arg("rgba")
+            .arg("-s")
+            .arg(&size)
+            .arg("-r")
+            .arg(&rate)
+            .arg("-i")
+            .arg("pipe:0")
+            .arg("-an")
+            .arg("-pix_fmt")
+            .arg("yuv420p");
+        match format {
+            VideoFormat::Mp4H264 => {
+                command
+                    .arg("-c:v")
+                    .arg("libx264")
+                    .arg("-preset")
+                    .arg("medium")
+                    .arg("-crf")
+                    .arg("20")
+                    .arg("-movflags")
+                    .arg("+faststart")
+                    .arg("-f")
+                    .arg("mp4");
+            }
+            VideoFormat::WebmVP9 => {
+                command
+                    .arg("-c:v")
+                    .arg("libvpx-vp9")
+                    .arg("-crf")
+                    .arg("32")
+                    .arg("-b:v")
+                    .arg("0")
+                    .arg("-deadline")
+                    .arg("good")
+                    .arg("-cpu-used")
+                    .arg("4")
+                    .arg("-f")
+                    .arg("webm");
+            }
+        }
+        command
+            .arg(&target_arg)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+        let mut child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ExportError::FfmpegUnavailable
+            } else {
+                ExportError::Io(error)
+            }
+        })?;
+
+        let write_result: Result<usize, ExportError> = (|| {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().ok_or(ExportError::UnsupportedFormat)?;
+            let mut written = 0usize;
+            for (index, data) in frames.into_iter().enumerate() {
+                if index >= limits.max_frames {
+                    return Err(ExportError::TooManyFrames {
+                        frames: index + 1,
+                        max: limits.max_frames,
+                    });
+                }
+                check_frame_len(&data, index, expected)?;
+                stdin
+                    .write_all(&data)
+                    .map_err(|_| ExportError::FfmpegFailed { code: None })?;
+                written += 1;
+            }
+            // Dropping stdin closes the pipe, telling FFmpeg the stream ended.
+            drop(stdin);
+            Ok(written)
+        })();
+
+        if write_result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return write_result.map(|_| ());
+        }
+        if write_result.unwrap_or(0) == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ExportError::UnsupportedFormat);
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(ExportError::FfmpegFailed {
+                code: status.code(),
+            });
+        }
+        Ok(())
+    })
 }
 
 /// Writes each frame as its own image file, holding one frame at a time.
